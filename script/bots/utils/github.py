@@ -6,7 +6,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from requests.exceptions import HTTPError
 
-from shared.external.github import download_logs, extract_logs
+from shared.external.github import download_job_logs, download_logs, extract_logs
 
 logging.basicConfig(format="%(levelname)s: %(message)s", level=logging.INFO)
 
@@ -90,6 +90,9 @@ class GithubLogService:
         """Download one run's logs; return its markers and whether it ran deferred."""
         download_logs(owner, repo, run_id, token)
         extract_logs("logs.zip", OUTPUT_DIR)
+        if not self.parse_logs(OUTPUT_DIR):
+            logging.info(f"Run {run_id} log archive has no markers, reading its job logs")
+            download_job_logs(owner, repo, run_id, token, OUTPUT_DIR)
         return (
             self.parse_logs(OUTPUT_DIR),
             self.logs_contain(OUTPUT_DIR, DEFERRED_MODE_MARKER),
