@@ -183,6 +183,41 @@ def test_extract_run_markers_detects_the_deferred_sentinel(monkeypatch, tmp_path
     assert service.extract_run_markers("o", "r", 2, "t") == ([{"chain_id": 1, "last_block": 940}], False)
 
 
+def test_extract_run_markers_reads_job_logs_when_the_archive_is_empty(monkeypatch, tmp_path):
+    import io
+    import zipfile
+
+    import bots.utils.github as github_utils
+    import shared.external.github as github_api
+
+    monkeypatch.chdir(tmp_path)
+
+    def download(owner, repo, run_id, token, output_file="logs.zip"):
+        data = io.BytesIO()
+        zipfile.ZipFile(data, "w").close()
+        open(output_file, "wb").write(data.getvalue())
+
+    class Response:
+        def __init__(self, payload=None, text=""):
+            self.status_code, self.payload, self.text = 200, payload, text
+
+        def json(self):
+            return self.payload
+
+    def get(url, **_kwargs):
+        if url.endswith("/actions/runs/7/jobs"):
+            return Response({"jobs": [{"id": 70}]})
+        assert url.endswith("/actions/jobs/70/logs")
+        return Response(text="2026-12-09T20:40:59Z INFO: Chain 1 / last block 26595076\n")
+
+    monkeypatch.setattr(github_utils, "download_logs", download)
+    monkeypatch.setattr(github_api.requests, "get", get)
+
+    assert GithubLogService().extract_chain_id_last_block("o", "r", 7, "t", None) == [
+        {"chain_id": 1, "last_block": 26595076}
+    ]
+
+
 # --- marker emission ----------------------------------------------------------
 
 

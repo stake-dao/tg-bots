@@ -52,6 +52,26 @@ def extract_logs(zip_file, output_dir):
     print(f"Logs extracted here : {output_dir}")
 
 
+def download_job_logs(owner, repo, run_id, token, output_dir):
+    """Write each job log of a run to ``output_dir``, one ``<job id>.txt`` per job.
+
+    GitHub sometimes serves an empty archive for a run whose logs still exist;
+    the per-job endpoint keeps returning them.
+    """
+    headers = {"Authorization": f"Bearer {token}"}
+    url = f"{GITHUB_API_URL}/repos/{owner}/{repo}/actions/runs/{run_id}/jobs"
+    response = requests.get(url, headers=headers, timeout=30)
+    if response.status_code != 200:
+        raise RuntimeError(f"Checkpoint job lookup failed: HTTP {response.status_code}")
+    for job in response.json()["jobs"]:
+        log_url = f"{GITHUB_API_URL}/repos/{owner}/{repo}/actions/jobs/{job['id']}/logs"
+        log = requests.get(log_url, headers=headers, timeout=30)
+        if log.status_code != 200:
+            raise RuntimeError(f"Checkpoint job log download failed: HTTP {log.status_code}")
+        with open(os.path.join(output_dir, f"{job['id']}.txt"), "w") as f:
+            f.write(log.text)
+
+
 def _list_workflow_runs(owner, repo, workflow_name, params):
     url = f"{GITHUB_API_URL}/repos/{owner}/{repo}/actions/workflows/{workflow_name}.yml/runs"
     response = requests.get(url, headers=_headers(), params=params, timeout=30)
