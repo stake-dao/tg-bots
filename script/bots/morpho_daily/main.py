@@ -44,12 +44,12 @@ def format_message(rows: List[Tuple[VaultConfig, VaultDailyData]]) -> str:
 
     total_tvl = sum(d.tvl_usd for _, d in rows)
 
-    delta_sum = None
-    for _, d in rows:
-        if d.tvl_usd_yesterday is not None:
-            if delta_sum is None:
-                delta_sum = 0.0
-            delta_sum += d.tvl_usd - d.tvl_usd_yesterday
+    # A partial delta must not look like the change for the whole portfolio.
+    delta_sum = (
+        sum(d.tvl_usd - d.tvl_usd_yesterday for _, d in rows)
+        if rows and all(d.tvl_usd_yesterday is not None for _, d in rows)
+        else None
+    )
 
     chain_tvl_formatted = abbreviate_number(total_tvl)
     if delta_sum is not None:
@@ -62,11 +62,12 @@ def format_message(rows: List[Tuple[VaultConfig, VaultDailyData]]) -> str:
 
     for vault, data in rows:
         tvl_formatted = abbreviate_number(data.tvl_usd)
-        apy_pct = data.net_apy * 100
+        apy = f"{data.net_apy * 100:.2f}%" if data.net_apy is not None else "unavailable"
         msgs.append(
-            f"  - <a href='{LENDING_URL}'>{vault.name}</a>: ${tvl_formatted} | APY {apy_pct:.2f}%"
+            f"  - <a href='{LENDING_URL}'>{vault.name}</a>: ${tvl_formatted} | APY {apy}"
         )
 
+    msgs.append("APY: 6h average, excluding rewards.")
     msgs.append("")
     total_formatted = abbreviate_number(total_tvl)
     msgs.append(f"<b>Total TVL: ${total_formatted}</b>")
@@ -87,7 +88,7 @@ def job():
             missing.append(vault.name)
             continue
         logging.info(
-            f"  {vault.name}: TVL=${data.tvl_usd:,.0f} | APY={data.net_apy*100:.2f}%"
+            f"  {vault.name}: TVL=${data.tvl_usd:,.0f} | 6h average APY={data.net_apy}"
         )
         rows.append((vault, data))
 

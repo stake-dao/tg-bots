@@ -3,19 +3,17 @@ Morpho market discovery and metadata caching.
 
 Discovers markets from two sources:
 1. V1 MetaMorpho vault supply queues (on-chain)
-2. Morpho GraphQL API (catches V2 vault allocations that don't expose supply queues)
+2. Morpho Read API (catches V2 vault allocations that don't expose supply queues)
 """
 
 import logging
 from typing import Dict, List, NamedTuple, Optional
 
-import requests
 from shared.services.data_hub_service import fetch_vault_aprs
+from shared.services.morpho_api import get_morpho_api_service
 from shared.services.web3_service import Web3Service, get_web3_service
 from shared.constants import ContractRegistry
 from web3 import Web3
-
-MORPHO_GRAPHQL_URL = "https://api.morpho.org/graphql"
 
 
 class MarketParams(NamedTuple):
@@ -154,30 +152,66 @@ def fetch_stakedao_aprs() -> Dict[str, float]:
         return {}
 
 
-def discover_stakedao_markets_from_api() -> List[Dict]:
-    """
-    Discover Stake DAO collateral markets via Morpho GraphQL API.
-
-    This catches markets allocated by V2 vaults that don't expose
-    supply queue functions (supplyQueueLength reverts).
-    """
-    query = """
-    {
-        markets(where: { search: "stakedao" }, first: 50) {
-            items {
-                marketId
-                collateralAsset { address symbol decimals }
-                loanAsset { address symbol decimals }
-            }
+def discover_stakedao_markets_from_api(web3_service: Web3Service) -> List[Dict]:
+    """Page through Ethereum markets and identify Stake DAO collateral on-chain."""
+    markets = get_morpho_api_service().get_markets(chain_id=1)
+    collaterals = sorted(
+        {
+            Web3.to_checksum_address(market["collateral_token"])
+            for market in markets
+            if int(market["collateral_token"], 16) != 0
         }
+    )
+    reward_vaults = {}
+    # REST has no text search. Probe only REWARD_VAULT first, so arbitrary
+    # collateral tokens with broken ERC-20 metadata cannot break discovery.
+    multicall = web3_service.get_contract(
+        "0xcA11bde05977b3631167028862bE2a173976CA11", "multicall3", 1
+    )
+    selector = Web3.keccak(text="REWARD_VAULT()")[:4]
+    for offset in range(0, len(collaterals), 100):
+        batch = collaterals[offset : offset + 100]
+        results = multicall.functions.tryAggregate(
+            False, [(address, selector) for address in batch]
+        ).call()
+        for address, (success, output) in zip(batch, results):
+            if success and len(output) == 32 and int.from_bytes(output, "big") != 0:
+                reward_vaults[address] = Web3.to_checksum_address(output[-20:])
+
+    if not reward_vaults:
+        return []
+    token_info = web3_service.get_token_info(list(reward_vaults), 1)
+    stakedao_tokens = {
+        address
+        for address, info in token_info.items()
+        if "stakedao"
+        in f"{info.get('name') or ''}{info.get('symbol') or ''}".lower().replace(
+            " ", ""
+        )
     }
-    """
-    response = requests.post(MORPHO_GRAPHQL_URL, json={"query": query}, timeout=30)
-    data = response.json()
-    if data.get("errors"):
-        raise RuntimeError(f"Morpho market discovery query failed: {data['errors']}")
-    response.raise_for_status()
-    return data["data"]["markets"]["items"]
+    selected = [
+        market
+        for market in markets
+        if Web3.to_checksum_address(market["collateral_token"]) in stakedao_tokens
+    ]
+    loans = sorted(
+        {Web3.to_checksum_address(market["loan_token"]) for market in selected}
+    )
+    if loans:
+        token_info.update(web3_service.get_token_info(loans, 1))
+    return [
+        dict(
+            market,
+            reward_vault=reward_vaults[
+                Web3.to_checksum_address(market["collateral_token"])
+            ],
+            collateral_info=token_info[
+                Web3.to_checksum_address(market["collateral_token"])
+            ],
+            loan_info=token_info[Web3.to_checksum_address(market["loan_token"])],
+        )
+        for market in selected
+    ]
 
 
 def get_active_markets(
@@ -279,23 +313,16 @@ def get_active_markets(
         )
 
     # --- API discovery: catch markets from V2 vaults ---
-    api_markets = discover_stakedao_markets_from_api()
+    api_markets = discover_stakedao_markets_from_api(web3_service)
     for api_market in api_markets:
-        market_id_hex = api_market["marketId"].lower()
+        market_id_hex = api_market["market_id"].lower()
         if market_id_hex in active_markets:
             continue
 
-        collateral = api_market["collateralAsset"]
-        loan = api_market["loanAsset"]
-        collateral_token = Web3.to_checksum_address(collateral["address"])
-
-        # Verify it's a Stake DAO collateral (has REWARD_VAULT)
-        if collateral_token not in collateral_to_vault:
-            vault_addr = get_reward_vault_address(collateral_token, web3_service)
-            if vault_addr:
-                collateral_to_vault[collateral_token] = vault_addr.lower()
-            else:
-                continue
+        collateral = api_market["collateral_info"]
+        loan = api_market["loan_info"]
+        collateral_token = Web3.to_checksum_address(api_market["collateral_token"])
+        collateral_to_vault[collateral_token] = api_market["reward_vault"].lower()
 
         collateral_apr = None
         vault_addr = collateral_to_vault.get(collateral_token)
@@ -307,7 +334,7 @@ def get_active_markets(
         active_markets[market_id_hex] = MarketMetadata(
             id=market_id,
             id_hex=market_id_hex,
-            loan_token=Web3.to_checksum_address(loan["address"]),
+            loan_token=Web3.to_checksum_address(api_market["loan_token"]),
             loan_symbol=loan.get("symbol", "UNKNOWN"),
             loan_decimals=loan.get("decimals", 18),
             collateral_token=collateral_token,

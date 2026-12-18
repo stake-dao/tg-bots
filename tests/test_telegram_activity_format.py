@@ -50,13 +50,14 @@ def test_accelerator_deposit_and_withdrawal_alerts(monkeypatch, withdrawal):
     service = SimpleNamespace(get_w3=lambda chain_id: None)
 
     fetch = bot.fetch_vault_withdrawals if withdrawal else bot.fetch_vault_deposits
-    events = fetch(vault, 100, 100, service)
+    events = fetch(vault, 100, 100, service, vault_apy=0.0317)
 
     assert len(events) == 1
     message = events[0]["message"]
     assert message.startswith("🦋 Frax Ecosystem Accelerator | Ethereum\n")
     action = "🔴 Withdrew" if withdrawal else "🟢 Deposited"
     assert f"{action} 1.25 frxUSD\n" in message
+    assert "Supply APY (6h avg, excl. rewards): 3.17%" in message
     assert f"href='https://app.morpho.org/ethereum/vault/{address}'" in message
     assert f"href='https://etherscan.io/tx/{tx_hash}'" in message
 
@@ -109,6 +110,30 @@ def test_morpho_market_header_uses_pair_without_market_prefix():
     market = SimpleNamespace(collateral_symbol="sdCRV", loan_symbol="USDC")
 
     assert format_market_header(market) == "🦋 sdCRV/USDC | Ethereum\n"
+
+
+def test_morpho_borrow_rate_is_labelled_as_average_apy():
+    from bots.morpho.main import format_apr_line
+
+    assert format_apr_line(0.1234, 0.0317) == (
+        "Collateral APR: 12.34% | Borrow APY (6h avg, excl. rewards): 3.17%"
+    )
+
+
+@pytest.mark.parametrize("yesterday", [None, 75.0])
+def test_morpho_recap_omits_incomplete_delta_and_handles_missing_apy(yesterday):
+    from bots.morpho_daily.main import VAULTS, format_message
+    from shared.services.morpho_api import VaultDailyData
+
+    message = format_message([
+        (VAULTS[0], VaultDailyData(125, 0.0317, 100)),
+        (VAULTS[1], VaultDailyData(80, None, yesterday)),
+    ])
+    delta = "" if yesterday is None else " (+$30)"
+    assert f"<b>Ethereum</b> - TVL: $205{delta}\n" in message
+    assert "APY 3.17%" in message
+    assert "APY unavailable" in message
+    assert "APY: 6h average, excluding rewards." in message
 
 
 def test_asdcrv_header_uses_market_asset_without_lending_prefix():

@@ -20,6 +20,24 @@ Entrypoints are relative to `script/bots/`. All schedules use UTC.
 
 Cron variables follow the workflow name in uppercase with hyphens replaced by underscores, such as `BOT_CRON_CURVE_POOLS` and `BOT_CRON_VOTEMARKET_V2`.
 
+### Morpho data
+
+The activity bot and daily recap use the public Morpho Read REST API; no Morpho
+API key is required. Supply and borrow APYs are realized six-hour averages,
+excluding rewards. The collateral APR still comes from Stake DAO Data Hub.
+Missing APYs are omitted from activity alerts and shown as unavailable in the recap.
+
+Market discovery follows all Ethereum REST pages and checks collateral tokens
+on-chain for `REWARD_VAULT()` and Stake DAO metadata. It retains the V1 supply
+queue discovery too. This replaces GraphQL's capped text search.
+
+Daily USD TVL uses raw vault assets, the underlying token's decimals and its
+Morpho spot price. Yesterday's TVL uses the latest hourly balance at or before
+24 hours ago (at most one hour older), priced at that snapshot's timestamp by
+the existing historical price service. The portfolio delta is omitted if any
+vault lacks that history or historical price. Missing current TVL prevents
+publishing a partial recap.
+
 ### Vote reminder — staged, not scheduled
 
 `script/bots/snapshot/delegation_reminder.py` is ported from `automation-jobs`
