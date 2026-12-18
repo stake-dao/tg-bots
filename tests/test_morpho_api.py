@@ -186,11 +186,12 @@ def test_market_discovery_keeps_all_matching_markets_and_verifies_collateral(
     from bots.morpho import markets
     from shared.services.web3_service import Web3Service
 
-    collateral, fake, unrelated, loan, reward = [
-        Web3.to_checksum_address("0x" + c * 40) for c in "12345"
+    collateral, fake, unrelated, loan, reward, broken, bad_loan, no_symbol = [
+        Web3.to_checksum_address("0x" + c * 40) for c in "12345678"
     ]
     market_id = "0x" + "ab" * 32
     other_id = "0x" + "cd" * 32
+    no_symbol_id = "0x" + "33" * 32
     rows = [
         {"market_id": market_id, "collateral_token": collateral, "loan_token": loan},
         {"market_id": other_id, "collateral_token": collateral, "loan_token": loan},
@@ -200,11 +201,47 @@ def test_market_discovery_keeps_all_matching_markets_and_verifies_collateral(
             "collateral_token": unrelated,
             "loan_token": loan,
         },
+        # Anyone can create these: none may fail discovery for the others.
+        {"market_id": "0x" + "11" * 32, "collateral_token": broken, "loan_token": loan},
+        {
+            "market_id": "0x" + "22" * 32,
+            "collateral_token": collateral,
+            "loan_token": bad_loan,
+        },
+        {"market_id": no_symbol_id, "collateral_token": no_symbol, "loan_token": loan},
     ]
     monkeypatch.setattr(
         requests, "get", lambda *a, **k: response({"data": rows, "cursor": None})
     )
     monkeypatch.setattr(markets, "get_morpho_api_service", morpho_api.MorphoApiService)
+
+    def string(value):
+        return (True, encode(["string"], [value]))
+
+    def number(value):
+        return (True, encode(["uint8"], [value]))
+
+    reverted = (False, b"")
+    # (name, symbol, decimals) answers. `fake` is absent: metadata must only be
+    # read for collateral that passed the REWARD_VAULT check, and for its loans.
+    metadata = {
+        collateral: (string("stakedao-LP"), string("stakedao-LP"), number(18)),
+        unrelated: (string("unrelated"), string("unrelated"), number(18)),
+        loan: (string("USDC"), string("USDC"), number(6)),
+        # A malformed string and an empty answer, both reported as successful.
+        broken: (string("stakedao-broken"), (True, b"\x01"), (True, b"")),
+        bad_loan: (string("Bad"), string("BAD"), reverted),
+        no_symbol: (string("Stake DAO LP"), reverted, number(18)),
+    }
+    selectors = [
+        Web3.keccak(text=f"{field}()")[:4] for field in ("name", "symbol", "decimals")
+    ]
+
+    def answer(address, selector):
+        address = Web3.to_checksum_address(address)
+        if selector == Web3.keccak(text="REWARD_VAULT()")[:4]:
+            return reverted if address == fake else (True, encode(["address"], [reward]))
+        return metadata[address][selectors.index(selector)]
 
     def eth_call(tx, **kwargs):
         data = (
@@ -212,35 +249,13 @@ def test_market_discovery_keeps_all_matching_markets_and_verifies_collateral(
             if isinstance(tx["data"], str)
             else tx["data"]
         )
-        if data[:4] == Web3.keccak(text="tryAggregate(bool,(address,bytes)[])")[:4]:
-            require_success, calls = decode(["bool", "(address,bytes)[]"], data[4:])
-            assert require_success is False
-            results = [
-                (False, b"")
-                if address.lower() == fake.lower()
-                else (True, encode(["address"], [reward]))
-                for address, _ in calls
-            ]
-            return encode(["(bool,bytes)[]"], [results])
-        # The real token-metadata multicall must only see verified collateral and loans.
-        (calls,) = decode(["(address,bytes)[]"], data[4:])
-        outputs = []
-        for address, selector in calls:
-            assert address.lower() != fake.lower()
-            if selector == Web3.keccak(text="decimals()")[:4]:
-                outputs.append(
-                    encode(["uint8"], [6 if address.lower() == loan.lower() else 18])
-                )
-            else:
-                name = (
-                    "USDC"
-                    if address.lower() == loan.lower()
-                    else "unrelated"
-                    if address.lower() == unrelated.lower()
-                    else "stakedao-LP"
-                )
-                outputs.append(encode(["string"], [name]))
-        return encode(["uint256", "bytes[]"], [100, outputs])
+        assert data[:4] == Web3.keccak(text="tryAggregate(bool,(address,bytes)[])")[:4]
+        require_success, calls = decode(["bool", "(address,bytes)[]"], data[4:])
+        assert require_success is False
+        return encode(
+            ["(bool,bytes)[]"],
+            [[answer(address, selector) for address, selector in calls]],
+        )
 
     w3 = Web3()
     monkeypatch.setattr(w3.eth, "call", eth_call)
@@ -253,7 +268,11 @@ def test_market_discovery_keeps_all_matching_markets_and_verifies_collateral(
     result = markets.get_active_markets(
         service, {reward.lower(): 0.123}, discovery_vaults=[]
     )
-    assert set(result) == {market_id, other_id}
+    # Kept: the two healthy markets and the one whose collateral only lacks a symbol.
+    # Dropped: malformed collateral metadata and the unreadable loan token.
+    assert set(result) == {market_id, other_id, no_symbol_id}
+    assert result[no_symbol_id].collateral_symbol == "UNKNOWN"
+    assert result[no_symbol_id].collateral_decimals == 18
     assert result[market_id].collateral_apr == 0.123
     assert result[market_id].collateral_decimals == 18
     assert result[market_id].loan_decimals == 6

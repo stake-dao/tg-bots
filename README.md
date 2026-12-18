@@ -29,7 +29,9 @@ Missing APYs are omitted from activity alerts and shown as unavailable in the re
 
 Market discovery follows all Ethereum REST pages and checks collateral tokens
 on-chain for `REWARD_VAULT()` and Stake DAO metadata. It retains the V1 supply
-queue discovery too. This replaces GraphQL's capped text search.
+queue discovery too. This replaces GraphQL's capped text search. Anyone can
+create a Morpho market, so a token whose name, symbol or decimals cannot be read
+is skipped instead of failing the run.
 
 Daily USD TVL uses raw vault assets, the underlying token's decimals and its
 Morpho spot price. Yesterday's TVL uses the latest hourly balance at or before

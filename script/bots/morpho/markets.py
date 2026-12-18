@@ -152,6 +152,43 @@ def fetch_stakedao_aprs() -> Dict[str, float]:
         return {}
 
 
+TOKEN_FIELDS = (("name", "string"), ("symbol", "string"), ("decimals", "uint8"))
+
+
+def read_token_info(multicall, addresses: List[str]) -> Dict[str, Dict]:
+    """Read ERC-20 metadata per token; a field a token cannot answer is None.
+
+    Anyone can create a Morpho market with any token, so one token with
+    missing or malformed metadata must not fail the read for the others.
+    """
+    calls = [
+        (address, Web3.keccak(text=f"{field}()")[:4])
+        for address in addresses
+        for field, _ in TOKEN_FIELDS
+    ]
+    results = []
+    for offset in range(0, len(calls), 300):
+        results.extend(
+            multicall.functions.tryAggregate(
+                False, calls[offset : offset + 300]
+            ).call()
+        )
+
+    info: Dict[str, Dict] = {address: {} for address in addresses}
+    for (address, _), (field, abi_type), (success, output) in zip(
+        calls, TOKEN_FIELDS * len(addresses), results
+    ):
+        value = None
+        if success:
+            try:
+                (value,) = multicall.w3.codec.decode([abi_type], output)
+            except Exception:
+                # The bytes come from an arbitrary contract: undecodable is unreadable.
+                pass
+        info[address][field] = value
+    return info
+
+
 def discover_stakedao_markets_from_api(web3_service: Web3Service) -> List[Dict]:
     """Page through Ethereum markets and identify Stake DAO collateral on-chain."""
     markets = get_morpho_api_service().get_markets(chain_id=1)
@@ -180,14 +217,13 @@ def discover_stakedao_markets_from_api(web3_service: Web3Service) -> List[Dict]:
 
     if not reward_vaults:
         return []
-    token_info = web3_service.get_token_info(list(reward_vaults), 1)
+    token_info = read_token_info(multicall, list(reward_vaults))
     stakedao_tokens = {
         address
         for address, info in token_info.items()
-        if "stakedao"
-        in f"{info.get('name') or ''}{info.get('symbol') or ''}".lower().replace(
-            " ", ""
-        )
+        if info["decimals"] is not None
+        and "stakedao"
+        in f"{info['name'] or ''}{info['symbol'] or ''}".lower().replace(" ", "")
     }
     selected = [
         market
@@ -197,21 +233,27 @@ def discover_stakedao_markets_from_api(web3_service: Web3Service) -> List[Dict]:
     loans = sorted(
         {Web3.to_checksum_address(market["loan_token"]) for market in selected}
     )
-    if loans:
-        token_info.update(web3_service.get_token_info(loans, 1))
-    return [
-        dict(
-            market,
-            reward_vault=reward_vaults[
-                Web3.to_checksum_address(market["collateral_token"])
-            ],
-            collateral_info=token_info[
-                Web3.to_checksum_address(market["collateral_token"])
-            ],
-            loan_info=token_info[Web3.to_checksum_address(market["loan_token"])],
+    loan_info = read_token_info(multicall, loans)
+
+    discovered = []
+    for market in selected:
+        collateral = Web3.to_checksum_address(market["collateral_token"])
+        loan = loan_info[Web3.to_checksum_address(market["loan_token"])]
+        if loan["decimals"] is None:
+            # Amounts cannot be formatted without the loan token's decimals.
+            logging.warning(
+                f"Skipping market {market['market_id']}: unreadable loan token {market['loan_token']}"
+            )
+            continue
+        discovered.append(
+            dict(
+                market,
+                reward_vault=reward_vaults[collateral],
+                collateral_info=token_info[collateral],
+                loan_info=loan,
+            )
         )
-        for market in selected
-    ]
+    return discovered
 
 
 def get_active_markets(
@@ -335,11 +377,11 @@ def get_active_markets(
             id=market_id,
             id_hex=market_id_hex,
             loan_token=Web3.to_checksum_address(api_market["loan_token"]),
-            loan_symbol=loan.get("symbol", "UNKNOWN"),
-            loan_decimals=loan.get("decimals", 18),
+            loan_symbol=loan["symbol"] or "UNKNOWN",
+            loan_decimals=loan["decimals"],
             collateral_token=collateral_token,
-            collateral_symbol=collateral.get("symbol", "UNKNOWN"),
-            collateral_decimals=collateral.get("decimals", 18),
+            collateral_symbol=collateral["symbol"] or "UNKNOWN",
+            collateral_decimals=collateral["decimals"],
             cap=0,
             enabled=True,
             collateral_apr=collateral_apr,
