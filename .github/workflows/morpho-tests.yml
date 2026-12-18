@@ -1,0 +1,43 @@
+name: Morpho bot tests
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/morpho-tests.yml"
+      - "script/bots/morpho/**"
+      - "script/bots/morpho_daily/**"
+      - "script/shared/services/morpho_api.py"
+      - "script/shared/services/price_service.py"
+      - "json/abi/multicall3.json"
+      - "requirements.txt"
+      - "tests/**"
+      - "tools/validate.py"
+  push:
+    branches-ignore: [main]
+    paths:
+      - ".github/workflows/morpho-tests.yml"
+      - "script/bots/morpho/**"
+      - "script/bots/morpho_daily/**"
+      - "script/shared/services/morpho_api.py"
+      - "script/shared/services/price_service.py"
+      - "json/abi/multicall3.json"
+      - "requirements.txt"
+      - "tests/**"
+      - "tools/validate.py"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: pip install -r requirements.txt pytest==8.2.2
+      - run: python tools/validate.py

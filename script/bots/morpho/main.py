@@ -232,7 +232,7 @@ def format_apr_line(
     if collateral_apr is not None:
         parts.append(f"Collateral APR: {collateral_apr * 100:.2f}%")
     if borrow_apr is not None:
-        parts.append(f"Borrow APR: {borrow_apr * 100:.2f}%")
+        parts.append(f"Borrow APY (6h avg, excl. rewards): {borrow_apr * 100:.2f}%")
 
     if parts:
         return " | ".join(parts)
@@ -300,7 +300,7 @@ def fetch_vault_deposits(
         message = format_vault_header(vault)
         message += f"{circles} Deposited {formatted_assets} {vault.asset_symbol}\n"
         if vault_apy is not None:
-            message += f"Supply APY: {vault_apy * 100:.2f}%\n"
+            message += f"Supply APY (6h avg, excl. rewards): {vault_apy * 100:.2f}%\n"
         if vault_tvl is not None:
             message += f"TVL ${format_amount(vault_tvl)}\n"
         message += format_user_info(owner, executor, is_safe, ETHERSCAN_URL)
@@ -353,7 +353,7 @@ def fetch_vault_withdrawals(
         message = format_vault_header(vault)
         message += f"{circles} Withdrew {formatted_assets} {vault.asset_symbol}\n"
         if vault_apy is not None:
-            message += f"Supply APY: {vault_apy * 100:.2f}%\n"
+            message += f"Supply APY (6h avg, excl. rewards): {vault_apy * 100:.2f}%\n"
         if vault_tvl is not None:
             message += f"TVL ${format_amount(vault_tvl)}\n"
         message += format_user_info(owner, executor, is_safe, ETHERSCAN_URL)
@@ -683,7 +683,7 @@ def job():
         logging.info(f"  Reallocations ({vault.name}): {len(reallocations)}")
         all_events.extend(reallocations)
 
-    # Fetch borrow APYs for all active markets (1 batch API call)
+    # Fetch six-hour average borrow APYs for all active markets.
     borrow_apys: Dict[str, float] = {}
     if active_markets:
         market_ids = list(active_markets.keys())
@@ -692,7 +692,7 @@ def job():
             if apy is not None:
                 market = active_markets[market_id]
                 logging.info(
-                    f"  {market.collateral_symbol}/{market.loan_symbol} Borrow APR: {apy * 100:.2f}%"
+                    f"  {market.collateral_symbol}/{market.loan_symbol} Borrow APY (6h avg, excl. rewards): {apy * 100:.2f}%"
                 )
 
     if active_markets:
