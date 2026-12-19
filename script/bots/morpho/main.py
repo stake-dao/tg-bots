@@ -13,7 +13,7 @@ import time
 from typing import Dict, List, NamedTuple, Optional
 
 from bots.morpho.markets import MarketMetadata, fetch_stakedao_aprs, get_active_markets
-from shared.services.morpho_api import get_morpho_api_service
+from shared.services.morpho_api import format_supply_apy, get_morpho_api_service
 from shared.bot_runner import get_block_range
 from dotenv import load_dotenv
 from shared.services.etherscan_service import get_logs_by_address_and_topics
@@ -264,7 +264,8 @@ def fetch_vault_deposits(
     from_block: int,
     to_block: int,
     web3_service,
-    vault_apy: float = None,
+    vault_apy: Optional[float] = None,
+    reward_apr: Optional[float] = None,
 ) -> List[Dict]:
     """Fetch Deposit events from a vault."""
     logs = get_logs_by_address_and_topics(
@@ -299,8 +300,9 @@ def fetch_vault_deposits(
 
         message = format_vault_header(vault)
         message += f"{circles} Deposited {formatted_assets} {vault.asset_symbol}\n"
-        if vault_apy is not None:
-            message += f"Supply APY (6h avg, excl. rewards): {vault_apy * 100:.2f}%\n"
+        supply_apy = format_supply_apy(vault_apy, reward_apr)
+        if supply_apy is not None:
+            message += f"Supply APY (6h avg): {supply_apy}\n"
         if vault_tvl is not None:
             message += f"TVL ${format_amount(vault_tvl)}\n"
         message += format_user_info(owner, executor, is_safe, ETHERSCAN_URL)
@@ -316,7 +318,8 @@ def fetch_vault_withdrawals(
     from_block: int,
     to_block: int,
     web3_service,
-    vault_apy: float = None,
+    vault_apy: Optional[float] = None,
+    reward_apr: Optional[float] = None,
 ) -> List[Dict]:
     """Fetch Withdraw events from a vault."""
     logs = get_logs_by_address_and_topics(
@@ -352,8 +355,9 @@ def fetch_vault_withdrawals(
 
         message = format_vault_header(vault)
         message += f"{circles} Withdrew {formatted_assets} {vault.asset_symbol}\n"
-        if vault_apy is not None:
-            message += f"Supply APY (6h avg, excl. rewards): {vault_apy * 100:.2f}%\n"
+        supply_apy = format_supply_apy(vault_apy, reward_apr)
+        if supply_apy is not None:
+            message += f"Supply APY (6h avg): {supply_apy}\n"
         if vault_tvl is not None:
             message += f"TVL ${format_amount(vault_tvl)}\n"
         message += format_user_info(owner, executor, is_safe, ETHERSCAN_URL)
@@ -625,15 +629,21 @@ def job():
     logging.info("Fetching APY/APR data...")
     morpho_api = get_morpho_api_service()
 
-    # Fetch vault APYs (1 API call per vault)
+    # Fetch native vault APYs from Morpho and reward APRs from Merkl.
     vault_apys: Dict[str, float] = {}
+    reward_aprs: Dict[str, float] = {}
     for vault in VAULTS:
         apy = morpho_api.get_vault_apy(vault.address)
-        if apy is not None:
-            vault_apys[vault.address] = apy
-            logging.info(f"  {vault.name} Supply APY: {apy * 100:.2f}%")
-        else:
+        if apy is None:
             logging.warning(f"  {vault.name} Supply APY: unavailable")
+            continue
+        vault_apys[vault.address] = apy
+        reward_apr = morpho_api.get_vault_reward_apr(vault.address)
+        if reward_apr is not None:
+            reward_aprs[vault.address] = reward_apr
+        logging.info(
+            f"  {vault.name} Supply APY (6h avg): {format_supply_apy(apy, reward_apr)}"
+        )
 
     all_events = []
 
@@ -641,11 +651,12 @@ def job():
     for vault in VAULTS:
         logging.info(f"Fetching vault events for {vault.name}")
         vault_apy = vault_apys.get(vault.address)
+        reward_apr = reward_aprs.get(vault.address)
         deposits = fetch_vault_deposits(
-            vault, from_block, current_block, web3_service, vault_apy
+            vault, from_block, current_block, web3_service, vault_apy, reward_apr
         )
         withdrawals = fetch_vault_withdrawals(
-            vault, from_block, current_block, web3_service, vault_apy
+            vault, from_block, current_block, web3_service, vault_apy, reward_apr
         )
         logging.info(f"  Deposits: {len(deposits)}, Withdrawals: {len(withdrawals)}")
         all_events.extend(deposits)
