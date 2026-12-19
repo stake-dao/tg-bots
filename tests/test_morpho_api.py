@@ -17,6 +17,14 @@ def response(body, status=200):
     return result
 
 
+def merkl_record(timestamp, avg, untrusted=False):
+    return {
+        "timestamp": str(timestamp),
+        "avg": avg,
+        "hasUntrustedContribution": untrusted,
+    }
+
+
 @pytest.mark.parametrize("decimals", [6, 18])
 def test_daily_tvl_uses_asset_units_and_price_at_the_historical_point(
     monkeypatch, decimals
@@ -25,6 +33,11 @@ def test_daily_tvl_uses_asset_units_and_price_at_the_historical_point(
     target = 200000 - 86400
 
     def get(url, params=None, **kwargs):
+        if url == "https://api.merkl.xyz/v4/opportunities":
+            # Only matches when the lookup is made for this vault on this chain.
+            return response([{"id": "7", "chainId": 8453, "explorerAddress": "VAULT"}])
+        if url == "https://api.merkl.xyz/v4/opportunities/7/apr-records":
+            return response([merkl_record(176400 + 3600 * hour, 1.2) for hour in range(6)])
         if url.endswith("/state/history"):
             return response(
                 {
@@ -65,15 +78,19 @@ def test_daily_tvl_uses_asset_units_and_price_at_the_historical_point(
     )
     result = morpho_api.MorphoApiService().get_vault_full_data("vault", chain_id=8453)
     assert result == morpho_api.VaultDailyData(
-        pytest.approx(15.6), 0.0317, pytest.approx(5.6)
+        pytest.approx(15.6), 0.0317, pytest.approx(5.6), pytest.approx(0.012)
     )
 
 
-@pytest.mark.parametrize("missing", ["price", "history", "historical_price", "apy"])
+@pytest.mark.parametrize(
+    "missing", ["price", "history", "historical_price", "apy", "rewards"]
+)
 def test_daily_missing_data_is_not_invented(monkeypatch, missing):
     monkeypatch.setattr(morpho_api.time, "time", lambda: 200000)
 
     def get(url, **kwargs):
+        if url.startswith("https://api.merkl.xyz"):
+            return response({}, 404) if missing == "rewards" else response([])
         if url.endswith("/price"):
             return response({"data": {"price": None if missing == "price" else 1.1}})
         if url.endswith("/state/history"):
@@ -107,10 +124,99 @@ def test_daily_missing_data_is_not_invented(monkeypatch, missing):
         assert result is None
     else:
         assert result.tvl_usd == pytest.approx(3.3)
-        assert result.net_apy == (None if missing == "apy" else 0.05)
+        assert result.native_apy == (None if missing == "apy" else 0.05)
+        assert result.reward_apr == (None if missing == "rewards" else 0.0)
         assert result.tvl_usd_yesterday == (
-            pytest.approx(1.8) if missing == "apy" else None
+            pytest.approx(1.8) if missing in ("apy", "rewards") else None
         )
+
+
+def test_reward_apr_averages_trusted_buckets_of_every_matching_opportunity(
+    monkeypatch,
+):
+    monkeypatch.setattr(morpho_api.time, "time", lambda: 200000)
+    # The last complete UTC hour before 200000, and five hours earlier.
+    last, first = 194400, 176400
+    unrelated = [
+        {"id": f"unrelated-{i}", "chainId": 1, "explorerAddress": "0xdef"}
+        for i in range(99)
+    ]
+    pages = {
+        # A full page: the lookup must ask for the next one.
+        0: unrelated + [{"id": "live", "chainId": 1, "explorerAddress": "0xABC"}],
+        1: [
+            {"id": "ended", "chainId": 1, "explorerAddress": "0xabc"},
+            {"id": "other-chain", "chainId": 8453, "explorerAddress": "0xabc"},
+        ],
+    }
+    # Only the vault's own opportunities have records: reading any other one
+    # raises in the fake, which the lookup reports as unknown rewards.
+    records = {
+        "live": [
+            merkl_record(last, 6.0),
+            merkl_record(first, 12.0),
+            merkl_record(first + 3600, 600.0, untrusted=True),
+            merkl_record(first - 3600, 6000.0),
+            merkl_record(last + 3600, 6000.0),
+        ],
+        "ended": [merkl_record(first, 3.0)],
+    }
+
+    def get(url, params, **kwargs):
+        if url == "https://api.merkl.xyz/v4/opportunities":
+            assert (params["chainId"], params["explorerAddress"]) == (1, "0xAbC")
+            assert params["items"] == 100
+            return response(pages[params["page"]])
+        assert params == {"grain": "HOUR", "from": first, "to": last}
+        opportunity_id = url.removeprefix(
+            "https://api.merkl.xyz/v4/opportunities/"
+        ).removesuffix("/apr-records")
+        return response(records[opportunity_id])
+
+    monkeypatch.setattr(requests, "get", get)
+    # Percentages over six hourly buckets, missing and untrusted ones as zero:
+    # (6 + 12) / 6 / 100 for "live", plus 3 / 6 / 100 for "ended".
+    assert morpho_api.MorphoApiService().get_vault_reward_apr(
+        "0xAbC"
+    ) == pytest.approx(0.035)
+
+
+@pytest.mark.parametrize(
+    "case, expected",
+    [
+        ("no_opportunity", 0.0),
+        ("no_record", 0.0),
+        ("opportunities_fail", None),
+        ("one_of_two_record_reads_fails", None),
+        ("malformed_record", None),
+    ],
+)
+def test_reward_apr_is_zero_only_after_a_complete_lookup(monkeypatch, case, expected):
+    monkeypatch.setattr(morpho_api.time, "time", lambda: 200000)
+
+    def get(url, **kwargs):
+        if url.endswith("/opportunities"):
+            if case == "opportunities_fail":
+                return response({}, 404)
+            if case == "no_opportunity":
+                return response([])
+            return response(
+                [
+                    {"id": name, "chainId": 1, "explorerAddress": "vault"}
+                    for name in ("a", "b")
+                ]
+            )
+        if case == "no_record":
+            return response([])
+        if case == "malformed_record":
+            return response([{"timestamp": "194400"}])
+        # A partial sum must not be shown as the vault's rewards.
+        if "/b/" in url:
+            return response({}, 404)
+        return response([merkl_record(194400, 6.0)])
+
+    monkeypatch.setattr(requests, "get", get)
+    assert morpho_api.MorphoApiService().get_vault_reward_apr("vault") == expected
 
 
 def test_borrow_averages_keep_zero_null_and_partial_failure_distinct(monkeypatch):

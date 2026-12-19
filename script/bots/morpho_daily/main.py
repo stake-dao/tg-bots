@@ -2,7 +2,11 @@ import logging
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
-from shared.services.morpho_api import VaultDailyData, get_morpho_api_service
+from shared.services.morpho_api import (
+    VaultDailyData,
+    format_supply_apy,
+    get_morpho_api_service,
+)
 from shared.bot_runner import run_bot, setup_bot
 from shared.communication.telegram import send_telegram_message
 from shared.constants import ContractRegistry, GlobalConstants
@@ -62,12 +66,12 @@ def format_message(rows: List[Tuple[VaultConfig, VaultDailyData]]) -> str:
 
     for vault, data in rows:
         tvl_formatted = abbreviate_number(data.tvl_usd)
-        apy = f"{data.net_apy * 100:.2f}%" if data.net_apy is not None else "unavailable"
+        apy = format_supply_apy(data.native_apy, data.reward_apr) or "unavailable"
         msgs.append(
             f"  - <a href='{LENDING_URL}'>{vault.name}</a>: ${tvl_formatted} | APY {apy}"
         )
 
-    msgs.append("APY: 6h average, excluding rewards.")
+    msgs.append("APY: 6h average, Merkl rewards included unless noted.")
     msgs.append("")
     total_formatted = abbreviate_number(total_tvl)
     msgs.append(f"<b>Total TVL: ${total_formatted}</b>")
@@ -88,7 +92,7 @@ def job():
             missing.append(vault.name)
             continue
         logging.info(
-            f"  {vault.name}: TVL=${data.tvl_usd:,.0f} | 6h average APY={data.net_apy}"
+            f"  {vault.name}: TVL=${data.tvl_usd:,.0f} | 6h average native APY={data.native_apy} | reward APR={data.reward_apr}"
         )
         rows.append((vault, data))
 

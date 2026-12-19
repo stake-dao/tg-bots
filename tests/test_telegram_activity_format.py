@@ -50,14 +50,14 @@ def test_accelerator_deposit_and_withdrawal_alerts(monkeypatch, withdrawal):
     service = SimpleNamespace(get_w3=lambda chain_id: None)
 
     fetch = bot.fetch_vault_withdrawals if withdrawal else bot.fetch_vault_deposits
-    events = fetch(vault, 100, 100, service, vault_apy=0.0317)
+    events = fetch(vault, 100, 100, service, vault_apy=0.0317, reward_apr=0.0525)
 
     assert len(events) == 1
     message = events[0]["message"]
     assert message.startswith("🦋 Frax Ecosystem Accelerator | Ethereum\n")
     action = "🔴 Withdrew" if withdrawal else "🟢 Deposited"
     assert f"{action} 1.25 frxUSD\n" in message
-    assert "Supply APY (6h avg, excl. rewards): 3.17%" in message
+    assert "Supply APY (6h avg): 8.42% (3.17% + 5.25% rewards)\n" in message
     assert f"href='https://app.morpho.org/ethereum/vault/{address}'" in message
     assert f"href='https://etherscan.io/tx/{tx_hash}'" in message
 
@@ -120,20 +120,37 @@ def test_morpho_borrow_rate_is_labelled_as_average_apy():
     )
 
 
+@pytest.mark.parametrize("native_apy, reward_apr, expected", [
+    (0.0549, 0.0525, "10.74% (5.49% + 5.25% rewards)"),
+    # A complete lookup that found no rewards: the native APY is the total.
+    (0.0317, 0.0, "3.17%"),
+    # Unknown rewards are not shown as zero.
+    (0.0317, None, "3.17% (excl. rewards)"),
+    # Rewards alone are not a supply rate.
+    (None, 0.0525, None),
+])
+def test_morpho_supply_apy_shows_rewards_only_when_known(
+    native_apy, reward_apr, expected
+):
+    from shared.services.morpho_api import format_supply_apy
+
+    assert format_supply_apy(native_apy, reward_apr) == expected
+
+
 @pytest.mark.parametrize("yesterday", [None, 75.0])
 def test_morpho_recap_omits_incomplete_delta_and_handles_missing_apy(yesterday):
     from bots.morpho_daily.main import VAULTS, format_message
     from shared.services.morpho_api import VaultDailyData
 
     message = format_message([
-        (VAULTS[0], VaultDailyData(125, 0.0317, 100)),
-        (VAULTS[1], VaultDailyData(80, None, yesterday)),
+        (VAULTS[0], VaultDailyData(125, 0.0317, 100, 0.0525)),
+        (VAULTS[1], VaultDailyData(80, None, yesterday, 0.0525)),
     ])
     delta = "" if yesterday is None else " (+$30)"
     assert f"<b>Ethereum</b> - TVL: $205{delta}\n" in message
-    assert "APY 3.17%" in message
-    assert "APY unavailable" in message
-    assert "APY: 6h average, excluding rewards." in message
+    assert "APY 8.42% (3.17% + 5.25% rewards)\n" in message
+    assert "APY unavailable\n" in message
+    assert "APY: 6h average, Merkl rewards included unless noted." in message
 
 
 def test_asdcrv_header_uses_market_asset_without_lending_prefix():

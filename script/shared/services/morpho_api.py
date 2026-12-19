@@ -8,38 +8,63 @@ import requests
 from shared.services.price_service import get_price_service
 
 MORPHO_REST_URL = "https://api.morpho.org"
+MERKL_REST_URL = "https://api.merkl.xyz"
 CACHE_TTL_SECONDS = 300
 APY_LOOKBACK = "six_hours"
+# Hourly Merkl buckets covering the same window as APY_LOOKBACK.
+REWARD_WINDOW_HOURS = 6
+MERKL_PAGE_SIZE = 100
 
 
 @dataclass
 class VaultDailyData:
     tvl_usd: float
-    net_apy: Optional[float]
+    native_apy: Optional[float]
     tvl_usd_yesterday: Optional[float]
+    # None means unknown, not zero: see get_vault_reward_apr.
+    reward_apr: Optional[float] = None
+
+
+def format_supply_apy(
+    native_apy: Optional[float], reward_apr: Optional[float]
+) -> Optional[str]:
+    """Supply rate for display, or None when the native APY is unknown.
+
+    Unknown rewards are never presented as a total: the native APY is shown
+    alone and marked as excluding them.
+    """
+    if native_apy is None:
+        return None
+    if reward_apr is None:
+        return f"{native_apy * 100:.2f}% (excl. rewards)"
+    if reward_apr == 0:
+        return f"{native_apy * 100:.2f}%"
+    return (
+        f"{(native_apy + reward_apr) * 100:.2f}% "
+        f"({native_apy * 100:.2f}% + {reward_apr * 100:.2f}% rewards)"
+    )
 
 
 class MorphoApiService:
-    """Morpho Read API client. APYs are six-hour averages excluding rewards."""
+    """Morpho Read API client, plus Merkl for the rewards Morpho leaves out.
+
+    Native APYs and reward APRs are six-hour averages.
+    """
 
     def __init__(self):
         self._cache: Dict[str, tuple[float, Any]] = {}
 
-    def _get(self, path: str, params: Optional[Dict] = None) -> Dict:
-        cache_key = f"{path}:{sorted((params or {}).items())}"
+    def _get_json(self, url: str, params: Optional[Dict] = None) -> Any:
+        cache_key = f"{url}:{sorted((params or {}).items())}"
         cached = self._cache.get(cache_key)
         if cached is not None and time.time() - cached[0] < CACHE_TTL_SECONDS:
             return cached[1]
 
         for attempt in range(1, 4):
             try:
-                response = requests.get(
-                    f"{MORPHO_REST_URL}{path}", params=params, timeout=30
-                )
+                response = requests.get(url, params=params, timeout=30)
                 response.raise_for_status()
                 data = response.json()
-                # Missing data is not an empty discovery page or a zero balance.
-                data["data"]
                 self._cache[cache_key] = (time.time(), data)
                 return data
             except requests.RequestException as exc:
@@ -50,6 +75,12 @@ class MorphoApiService:
                     raise
                 time.sleep(2 * attempt)
 
+    def _get(self, path: str, params: Optional[Dict] = None) -> Dict:
+        data = self._get_json(f"{MORPHO_REST_URL}{path}", params)
+        # Missing data is not an empty discovery page or a zero balance.
+        data["data"]
+        return data
+
     def get_vault_apy(self, vault_address: str, chain_id: int = 1) -> Optional[float]:
         try:
             data = self._get(
@@ -59,6 +90,72 @@ class MorphoApiService:
             return data["apy"]
         except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
             logging.warning(f"Morpho vault APY unavailable: {exc}")
+            return None
+
+    def get_vault_reward_apr(
+        self, vault_address: str, chain_id: int = 1
+    ) -> Optional[float]:
+        """Six-hour average Merkl reward APR for a vault, as a fraction.
+
+        0.0 means a complete lookup found no rewards. None means the lookup
+        failed, so the rewards are unknown.
+        """
+        try:
+            opportunities = []
+            page = 0
+            while True:
+                batch = self._get_json(
+                    f"{MERKL_REST_URL}/v4/opportunities",
+                    {
+                        "chainId": chain_id,
+                        "explorerAddress": vault_address,
+                        "items": MERKL_PAGE_SIZE,
+                        "page": page,
+                    },
+                )
+                opportunities.extend(batch)
+                if len(batch) < MERKL_PAGE_SIZE:
+                    break
+                page += 1
+            # Keep opportunities whose campaigns ended: they may still have paid
+            # inside the window. Re-check the filter, which Merkl applies loosely.
+            opportunity_ids = sorted(
+                {
+                    opportunity["id"]
+                    for opportunity in opportunities
+                    if opportunity["chainId"] == chain_id
+                    and (opportunity["explorerAddress"] or "").lower()
+                    == vault_address.lower()
+                }
+            )
+
+            last = int(time.time()) // 3600 * 3600 - 3600  # last complete UTC hour
+            first = last - (REWARD_WINDOW_HOURS - 1) * 3600
+            total = 0.0
+            for opportunity_id in opportunity_ids:
+                records = self._get_json(
+                    f"{MERKL_REST_URL}/v4/opportunities/{opportunity_id}/apr-records",
+                    {"grain": "HOUR", "from": first, "to": last},
+                )
+                # One value per hourly bucket of the window. A missing or
+                # untrusted bucket counts as zero through the fixed divisor.
+                buckets = {
+                    int(record["timestamp"]): record["avg"]
+                    for record in records
+                    if record["hasUntrustedContribution"] is not True
+                    and first <= int(record["timestamp"]) <= last
+                }
+                # Merkl reports percentages.
+                total += sum(buckets.values()) / REWARD_WINDOW_HOURS / 100
+            return total
+        except (
+            requests.RequestException,
+            AttributeError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            logging.warning(f"Merkl rewards unavailable for {vault_address}: {exc}")
             return None
 
     def get_market_borrow_apy(
@@ -143,8 +240,9 @@ class MorphoApiService:
 
         return VaultDailyData(
             tvl_usd=tvl_usd,
-            net_apy=self.get_vault_apy(vault_address, chain_id),
+            native_apy=self.get_vault_apy(vault_address, chain_id),
             tvl_usd_yesterday=tvl_usd_yesterday,
+            reward_apr=self.get_vault_reward_apr(vault_address, chain_id),
         )
 
 
