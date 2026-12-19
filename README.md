@@ -27,6 +27,15 @@ API key is required. Supply and borrow APYs are realized six-hour averages,
 excluding rewards. The collateral APR still comes from Stake DAO Data Hub.
 Missing APYs are omitted from activity alerts and shown as unavailable in the recap.
 
+Morpho's REST API leaves Merkl rewards out, so the supply APY adds them back:
+for each vault, the reward APR of every Merkl opportunity targeting the vault,
+averaged over the last six complete hourly buckets, from the public Merkl API
+(no API key). Messages show the total with its parts, such as
+`10.74% (5.49% + 5.25% rewards)`. When Merkl cannot be read, the native APY is
+shown alone and marked `(excl. rewards)`. Rewards a vault earns through its
+allocations rather than through a campaign on the vault itself are not counted.
+The borrow APY never included rewards.
+
 Market discovery follows all Ethereum REST pages and checks collateral tokens
 on-chain for `REWARD_VAULT()` and Stake DAO metadata. It retains the V1 supply
 queue discovery too. This replaces GraphQL's capped text search. Anyone can
