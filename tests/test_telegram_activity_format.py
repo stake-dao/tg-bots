@@ -42,6 +42,7 @@ def test_accelerator_deposit_and_withdrawal_alerts(monkeypatch, withdrawal):
         "data": "0x" + encode(["uint256", "uint256"], [125 * 10**16, 119 * 10**16]).hex(),
         "transactionHash": tx_hash,
         "blockNumber": "0x64",
+        "logIndex": "0x0",
     }
     monkeypatch.setattr(bot, "get_logs_by_address_and_topics", lambda *args: [log])
     monkeypatch.setattr(bot, "get_tx_sender", lambda *args: user)
@@ -78,6 +79,7 @@ def test_accelerator_reallocation_alert(monkeypatch):
         "topics": [bot.TOPIC_ALLOCATE, topic_user, topic_adapter],
         "transactionHash": tx_hash,
         "blockNumber": "0x64",
+        "logIndex": "0x1",
     }
     supply = {
         "address": bot.ContractRegistry.MORPHO_BLUE[1],

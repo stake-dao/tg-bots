@@ -80,6 +80,21 @@ def _list_workflow_runs(owner, repo, workflow_name, params):
     return response.json()["workflow_runs"]
 
 
+def migration_run(owner, repo, workflow_name):
+    """Do not seed Redis from a stale or incomplete page of successful runs."""
+    expected = int(os.environ["GITHUB_RUN_NUMBER"]) - 1
+    runs = _list_workflow_runs(owner, repo, workflow_name, {"per_page": 100})
+    for run in sorted(runs, key=lambda r: r["run_number"], reverse=True):
+        if run["run_number"] > expected:
+            continue
+        if run["run_number"] != expected or run["status"] != "completed":
+            break
+        if run["conclusion"] == "success":
+            return run
+        expected -= 1
+    raise RuntimeError(f"Cannot verify the previous successful {workflow_name} run")
+
+
 def get_last_workflow_run(owner, repo, workflow_name):
     """Newest successful run whose job really ran: the legacy bots' checkpoint."""
     headers = _headers()

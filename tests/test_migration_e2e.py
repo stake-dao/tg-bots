@@ -17,6 +17,7 @@ def isolated_bot(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_TOKEN", "fixture-token")
     monkeypatch.setenv("GITHUB_RUN_ID", "3")
+    monkeypatch.setenv("GITHUB_RUN_NUMBER", "3")
     monkeypatch.setenv("PROD", "True")
     monkeypatch.setattr(GlobalConstants, "BOT_API_KEY", "fixture-bot")
     state = {"checkpoint": 900, "head": 1000, "lookup_status": 200, "payloads": []}
@@ -42,9 +43,9 @@ def isolated_bot(monkeypatch, tmp_path):
         if url.endswith("/runs"):
             response.status_code = state["lookup_status"]
             response.json.return_value = {"workflow_runs": [
-                {"id": 3, "conclusion": "failure", "jobs_url": "https://fixture.invalid/current"},
-                {"id": 2, "conclusion": "skipped", "jobs_url": "https://fixture.invalid/skipped"},
-                {"id": 1, "conclusion": "success", "jobs_url": "https://fixture.invalid/previous"},
+                {"id": 3, "run_number": 3, "status": "in_progress", "conclusion": None, "jobs_url": "https://fixture.invalid/current"},
+                {"id": 2, "run_number": 2, "status": "completed", "conclusion": "skipped", "jobs_url": "https://fixture.invalid/skipped"},
+                {"id": 1, "run_number": 1, "status": "completed", "conclusion": "success", "jobs_url": "https://fixture.invalid/previous"},
             ]}
         elif url.endswith("/skipped"):
             response.json.return_value = {"jobs": [{"conclusion": "skipped"}]}
@@ -322,8 +323,143 @@ def test_native_web3_keeps_rpc_fallback_and_poa(monkeypatch):
 
 
 
+@pytest.fixture
+def alert_redis(monkeypatch):
+    from shared import alert_state
+
+    hashes = {}
+    client = MagicMock()
+    client.hgetall.side_effect = lambda key: hashes.get(key, {}).copy()
+    client.hsetnx.side_effect = lambda key, field, value: hashes.setdefault(key, {}).setdefault(field, value)
+    client.hset.side_effect = lambda key, mapping: hashes[key].update(mapping)
+
+    def advance(script, count, key, start, next_block):
+        assert hashes[key]["next"] == start < next_block
+        hashes[key] = {"next": next_block}
+        return 1
+
+    client.eval.side_effect = advance
+    monkeypatch.setattr(alert_state, "get_redis_client", lambda: client)
+    return client
+
+
+def test_morpho_retry_groups_position_and_skips_confirmed_logs(isolated_bot, alert_redis, monkeypatch):
+    from eth_abi import encode
+    from bots.morpho import main as morpho
+    from shared import alert_state
+
+    state, w3 = isolated_bot
+    market = SimpleNamespace(
+        id_hex="0x" + "12" * 32, collateral_symbol="PYcrvUSD", loan_symbol="frxUSD",
+        collateral_decimals=18, loan_decimals=18, collateral_apr=0.1083, is_stakedao_collateral=True,
+    )
+    user = "0x" + "35" * 20
+    tx = "0x" + "ab" * 32
+    borrow = {
+        "transactionHash": tx, "blockNumber": "0x38e", "logIndex": "0x10",
+        "topics": [morpho.TOPIC_BORROW, market.id_hex, pad_address(user)],
+        "data": "0x" + encode(["address", "uint256", "uint256"], [user, 38979 * 10**18, 12]).hex(),
+    }
+    collateral = {
+        "transactionHash": tx, "blockNumber": "0x38e", "logIndex": "0xf",
+        "topics": [morpho.TOPIC_SUPPLY_COLLATERAL, market.id_hex, pad_address(user), pad_address(user)],
+        "data": "0x" + encode(["uint256"], [44665 * 10**18]).hex(),
+    }
+    logs = {
+        morpho.TOPIC_BORROW: [borrow, borrow, dict(borrow, transactionHash="0xbeef", logIndex="0x11")],
+        morpho.TOPIC_SUPPLY_COLLATERAL: [collateral],
+    }
+    monkeypatch.setattr(morpho, "get_logs_by_address_and_topics", lambda a, lo, hi, t, c: logs.get(t["0"], []))
+    monkeypatch.setattr(morpho, "get_web3_service", lambda chain: SimpleNamespace(get_w3=lambda _: w3))
+    monkeypatch.setattr(morpho, "VAULTS", [])
+    monkeypatch.setattr(morpho, "fetch_stakedao_aprs", lambda: {})
+    monkeypatch.setattr(morpho, "get_active_markets", lambda *a, **kw: {market.id_hex: market})
+    api = SimpleNamespace(get_markets_borrow_apy_batch=lambda ids: {market.id_hex: 0.099})
+    monkeypatch.setattr(morpho, "get_morpho_api_service", lambda: api)
+    monkeypatch.setattr(morpho.time, "sleep", lambda _: None)
+    attempts = []
+
+    def send(token, channel, message):
+        attempts.append(message)
+        return len(attempts) != 2
+
+    monkeypatch.setattr(alert_state, "send_telegram_message", send)
+    with pytest.raises(RuntimeError, match="Telegram"):
+        morpho.job()
+    first, failed = attempts
+    assert first.index("Deposited 44,665.00") < first.index("Borrowed 38,979.00")
+    assert first.count("Borrowed") == first.count("User:") == first.count("Borrow APY") == 1
+    assert tx in first and "0xbeef" in failed
+    state["lookup_status"] = 503
+    state["head"] -= 1
+    with pytest.raises(RuntimeError, match="behind"):
+        morpho.job()
+    state["head"] += 2
+    morpho.job()
+    assert attempts == [first, failed, failed]
+
+
+@pytest.mark.parametrize("failure", ["redis", "stale_page", "stale_marker"])
+def test_no_bootstrap_from_unverified_state(isolated_bot, alert_redis, monkeypatch, failure):
+    from shared.alert_state import AlertState
+
+    state, w3 = isolated_bot
+    if failure == "redis":
+        alert_redis.hgetall.side_effect = ConnectionError("Redis unavailable")
+    elif failure == "stale_page":
+        monkeypatch.setenv("GITHUB_RUN_NUMBER", "68560")
+    else:
+        state.update(checkpoint=26721048, head=26728499)
+    with pytest.raises((ConnectionError, RuntimeError)):
+        AlertState("morpho", "fixture-bot", "@chat").begin(1, w3, 300)
+    if failure != "stale_marker":
+        assert not any(url.endswith("/logs") for url in state.get("reads", []))
+    if failure != "redis":
+        assert not alert_redis.hgetall("tg-bot:morpho:1")
+    else:
+        assert not state.get("reads")
+
+
+def test_votemarket_retries_only_unconfirmed_campaigns(isolated_bot, alert_redis, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from bots.votemarket.v2 import votemarket as vm
+    from shared import alert_state
+
+    state, w3 = isolated_bot
+    address = "0x" + "11" * 20
+    state["extra_checkpoint"] = "\nChain 42161 / last block 600"
+    monkeypatch.setattr(vm, "web3_service", SimpleNamespace(w3={42161: w3}, get_w3=lambda _: w3))
+    monkeypatch.setattr(vm, "get_all_platforms", lambda: ([{42161: [address]}], {address: "Curve"}, {address: "curve"}))
+    logs = [{
+        "transactionHash": b"a" * 32, "logIndex": index,
+        "args": {"campaignId": campaign, "rewardToken": address, "gauge": address,
+                 "numberOfPeriods": 2, "totalRewardAmount": 59538 * 10**16},
+    } for index, campaign in [(18, 2264), (19, 2265)]]
+    created = w3.eth.contract.return_value.events.CampaignCreated.return_value
+    monkeypatch.setattr(vm, "fetch_event_logs", lambda event, *args: logs if event is created else [])
+    monkeypatch.setattr(vm, "get_gauge_info", AsyncMock(return_value=("USD3/frxUSD", 1)))
+    monkeypatch.setattr(vm, "fetch_token_price", lambda *args: 0.37)
+    multicall = MagicMock()
+    multicall.return_value.call.return_value = [18, "WFRAX", vm.ZERO_ADDRESS, [], False] * 2
+    monkeypatch.setattr(vm, "W3Multicall", multicall)
+    monkeypatch.setattr(vm.time, "sleep", lambda _: None)
+    attempts = []
+
+    def send(token, channel, message):
+        attempts.append(re.search(r"campaign (\d+)", message)[1])
+        return len(attempts) != 2
+
+    monkeypatch.setattr(alert_state, "send_telegram_message", send)
+    with pytest.raises(RuntimeError, match="Telegram"):
+        asyncio.run(vm.job())
+    monkeypatch.setattr(vm, "fetch_token_price", lambda *args: 0.33)
+    asyncio.run(vm.job())
+    assert attempts == ["2264", "2265", "2265"]
+
+
 @pytest.mark.parametrize("rpc_fails", [False, True])
-def test_votemarket_multichain_recovers_logs_once_per_run(isolated_bot, monkeypatch, caplog, rpc_fails):
+def test_votemarket_multichain_imports_logs_only_once(isolated_bot, alert_redis, monkeypatch, caplog, rpc_fails):
     import asyncio
     from bots.votemarket.v2 import votemarket
 
@@ -367,13 +503,16 @@ def test_votemarket_multichain_recovers_logs_once_per_run(isolated_bot, monkeypa
     assert sum(method == "eth_getLogs" for method, _ in rpc_calls) == 6
     assert state["payloads"] == []
     state["reads"].clear()
+    state["checkpoint"] = 10  # stale logs must never be consulted again
+    rpc_calls.clear()
     asyncio.run(votemarket.main())
-    assert sum(url.endswith("/logs") for url in state["reads"]) == 1
+    assert not state["reads"]
+    assert not any(method == "eth_getLogs" for method, _ in rpc_calls)
 
 
 
 @pytest.mark.parametrize("rpc_fails", [False, True])
-def test_votemarket_scans_only_active_platforms(isolated_bot, monkeypatch, rpc_fails):
+def test_votemarket_scans_only_active_platforms(isolated_bot, alert_redis, monkeypatch, rpc_fails):
     import asyncio
     from web3 import Web3
     from web3.providers import BaseProvider
