@@ -1,14 +1,12 @@
 import logging
 import os
-import signal
 import time
-from collections import Counter
 
 import requests
-from shared.bot_runner import commit_block_range, get_block_range, retain_uncommitted_ranges
+from shared.alert_state import AlertState, log_id
+from shared.bot_runner import run_bot
 from dotenv import load_dotenv
 from shared.address import format_eth_address
-from shared.communication.telegram import send_telegram_message
 from shared.utils.safe import format_user_info, is_safe_multisig
 from shared.constants import (
     ZERO_ADDRESS,
@@ -113,9 +111,6 @@ DEFAULT_MAX_BLOCKS_PER_RUN = 50000
 # next run, leaving headroom before the workflow's 20-minute timeout.
 RUN_BUDGET_SECONDS = 15 * 60
 
-# Telegram deliveries that failed during the run, per chain.
-failed_sends = Counter()
-
 # Dispatch inputs adjusting the recovered checkpoints (see curve-pools.yml).
 RESET_CHAIN_IDS_ENV = "BOT_RESET_CHAIN_IDS"
 CHECKPOINT_OVERRIDES_ENV = "BOT_CHECKPOINT_OVERRIDES"
@@ -131,27 +126,6 @@ EVENT_TYPES = {
     "ADD_LIQUIDITY_STABLE": 7,
     "DEPOSITED_V2": 8,
 }
-
-
-def send_telegram_message_curve(message, chainId=1, parse_mode="html"):
-    """
-    # DEBUG MODE: Commenting out telegram sends to test locally
-    print("[DEBUG] Telegram message would be sent:")
-    print("=" * 80)
-    print(message)
-    print("=" * 80)
-    """
-    channels = [GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID]
-    if chainId == 56:
-        channels.append(GlobalConstants.TELEGRAM_PUBLIC_CHINOIS_CHANNEL_ID)
-    for channel in channels:
-        if not send_telegram_message(
-            GlobalConstants.BOT_API_KEY,
-            channel,
-            message,
-            parse_mode,
-        ):
-            failed_sends[chainId] += 1
 
 
 def getPool(poolAddress, allPools, blockchainId):
@@ -367,10 +341,10 @@ def manageSwapStable(w3, poolAddress, event, chainId):
         msg += f"{formatted_tokenSoldBalance} {tokenSoldSymbol} {formatted_tokenSoldPercentage}%\n"
         msg += f"{formatted_tokenBoughtBalance} {tokenBoughtSymbol} {formatted_tokenBoughtPercentage}%"
 
-        send_telegram_message_curve(msg, chainId)
+        return msg
 
     except Exception as e:
-        print(e)
+        raise RuntimeError(f"Failed to format Curve event {log_id(event)}") from e
 
 
 def manageAddLiquidityStable(w3, poolAddress, event, chainId):
@@ -433,10 +407,10 @@ def manageAddLiquidityStable(w3, poolAddress, event, chainId):
             formatted_percentage = "{:,.2f}".format(percentage)
             msg += f"{formatted_coinBalance} {tokenSymbol} {formatted_percentage}%\n"
 
-        send_telegram_message_curve(msg, chainId)
+        return msg
 
     except Exception as e:
-        print(e)
+        raise RuntimeError(f"Failed to format Curve event {log_id(event)}") from e
 
 
 def manageSwapV3(w3, poolAddress, event, chainId):
@@ -541,10 +515,10 @@ def manageSwapV3(w3, poolAddress, event, chainId):
         msg += f"{formatted_token0Balance} {token0Symbol} {formatted_token0Percentage}%\n"
         msg += f"{formatted_token1Balance} {token1Symbol} {formatted_token1Percentage}%"
 
-        send_telegram_message_curve(msg, chainId)
+        return msg
 
     except Exception as e:
-        print(e)
+        raise RuntimeError(f"Failed to format Curve event {log_id(event)}") from e
 
 
 def manageTokenEchange(
@@ -600,16 +574,16 @@ def manageTokenEchange(
 
         msg += getPoolBalancesMsg(w3, poolAddress, pool, blockNumber)
 
-        send_telegram_message_curve(msg, chainId)
+        return msg
 
     except Exception as e:
-        print(e)
+        raise RuntimeError(f"Failed to format Curve event {log_id(event)}") from e
 
 
 def manageAddLiquidity(
     w3, poolAddress, event, allPools, blockchainId, chainId
 ):
-    manageLiquidity(
+    return manageLiquidity(
         w3, poolAddress, event, allPools, blockchainId, False, chainId
     )
 
@@ -617,7 +591,7 @@ def manageAddLiquidity(
 def manageRemoveLiquidity(
     w3, poolAddress, event, allPools, blockchainId, chainId
 ):
-    manageLiquidity(
+    return manageLiquidity(
         w3, poolAddress, event, allPools, blockchainId, True, chainId
     )
 
@@ -669,10 +643,10 @@ def manageLiquidity(
         msg += "\n\n"
         msg += getPoolBalancesMsg(w3, poolAddress, pool, blockNumber)
 
-        send_telegram_message_curve(msg, chainId)
+        return msg
 
     except Exception as e:
-        print(e)
+        raise RuntimeError(f"Failed to format Curve event {log_id(event)}") from e
 
 
 def manageRemoveLiquidityOneCoin(
@@ -739,10 +713,10 @@ def manageRemoveLiquidityOneCoin(
         msg += f"Removed {formatted_coin_amount_received} {coinSymbol}\n\n"
         msg += getPoolBalancesMsg(w3, poolAddress, pool, blockNumber)
 
-        send_telegram_message_curve(msg, chainId)
+        return msg
 
     except Exception as e:
-        print(e)
+        raise RuntimeError(f"Failed to format Curve event {log_id(event)}") from e
 
 
 def manageDeposit(w3, event, chainId, lockersApi):
@@ -838,10 +812,10 @@ def manageDeposit(w3, event, chainId, lockersApi):
         msg += getMsgUser(w3, event, explorerLink)
         msg += f"{tokenSymbol.upper()} locker : {formatted_supply_locked} sd{tokenSymbol.upper()}"
 
-        send_telegram_message_curve(msg, chainId)
+        return msg
 
     except Exception as e:
-        print(e)
+        raise RuntimeError(f"Failed to format Curve event {log_id(event)}") from e
 
 
 def manageDepositWithTransfer(w3, event, chainId, lockersApi):
@@ -955,10 +929,10 @@ def manageDepositWithTransfer(w3, event, chainId, lockersApi):
         if supplyLocked > 0:
             msg += f"{tokenSymbol.upper()} locker : {formatted_supply_locked} sd{tokenSymbol.upper()}"
 
-        send_telegram_message_curve(msg, chainId)
+        return msg
 
     except Exception as e:
-        print(e)
+        raise RuntimeError(f"Failed to format Curve event {log_id(event)}") from e
 
 
 def getPoolBalancesMsg(w3, poolAddress, pool, blockNumber):
@@ -1213,14 +1187,14 @@ def dedupe_and_sort_events(allEvents):
     return allEvents
 
 
-def dispatch_chain_events(web3, chainId, allEvents, lockersApi):
+def dispatch_chain_events(web3, chainId, allEvents, lockersApi, state):
     blockchainId = BLOCKCHAIN_IDS[chainId]
 
     # Manage events
     allPools = get_pools_from_api()
     for event in allEvents:
         if event["type"] == EVENT_TYPES["TOKEN_EXCHANGE"]:
-            manageTokenEchange(
+            message = manageTokenEchange(
                 web3,
                 event["address"],
                 event,
@@ -1229,7 +1203,7 @@ def dispatch_chain_events(web3, chainId, allEvents, lockersApi):
                 chainId,
             )
         elif event["type"] == EVENT_TYPES["ADD_LIQUIDITY"]:
-            manageAddLiquidity(
+            message = manageAddLiquidity(
                 web3,
                 event["address"],
                 event,
@@ -1238,7 +1212,7 @@ def dispatch_chain_events(web3, chainId, allEvents, lockersApi):
                 chainId,
             )
         elif event["type"] == EVENT_TYPES["REMOVE_LIQUIDITY"]:
-            manageRemoveLiquidity(
+            message = manageRemoveLiquidity(
                 web3,
                 event["address"],
                 event,
@@ -1247,7 +1221,7 @@ def dispatch_chain_events(web3, chainId, allEvents, lockersApi):
                 chainId,
             )
         elif event["type"] == EVENT_TYPES["REMOVE_LIQUIDITY_ONE_COIN"]:
-            manageRemoveLiquidityOneCoin(
+            message = manageRemoveLiquidityOneCoin(
                 web3,
                 event["address"],
                 event,
@@ -1256,20 +1230,27 @@ def dispatch_chain_events(web3, chainId, allEvents, lockersApi):
                 chainId,
             )
         elif event["type"] == EVENT_TYPES["SWAP_V3"]:
-            manageSwapV3(web3, event["address"], event, chainId)
+            message = manageSwapV3(web3, event["address"], event, chainId)
         elif event["type"] == EVENT_TYPES["SWAP_STABLE"]:
-            manageSwapStable(web3, event["address"], event, chainId)
+            message = manageSwapStable(web3, event["address"], event, chainId)
         elif event["type"] == EVENT_TYPES["DEPOSITED"]:
-            manageDeposit(web3, event, chainId, lockersApi)
+            message = manageDeposit(web3, event, chainId, lockersApi)
         elif event["type"] == EVENT_TYPES["DEPOSITED_V2"]:
-            manageDepositWithTransfer(web3, event, chainId, lockersApi)
+            message = manageDepositWithTransfer(web3, event, chainId, lockersApi)
         elif event["type"] == EVENT_TYPES["ADD_LIQUIDITY_STABLE"]:
-            manageAddLiquidityStable(
+            message = manageAddLiquidityStable(
                 web3, event["address"], event, chainId
             )
+        else:
+            raise ValueError(f"Unexpected Curve event type: {event['type']}")
+        if message:
+            event_ids = [log_id(event)]
+            state.send(event_ids, message)
+            if chainId == 56:
+                state.send(event_ids, message, channel=GlobalConstants.TELEGRAM_PUBLIC_CHINOIS_CHANNEL_ID)
 
 
-def process_chain(web3, chainId, from_block, current_block, lockersApi):
+def process_chain(web3, chainId, from_block, current_block, lockersApi, state):
     """Scan one chain's block window and send every notification it contains."""
     allEvents = dedupe_and_sort_events(
         collect_chain_events(web3, chainId, from_block, current_block)
@@ -1280,7 +1261,7 @@ def process_chain(web3, chainId, from_block, current_block, lockersApi):
     reset = getattr(web3.provider, "reset", None)
     if reset is not None:
         reset()
-    dispatch_chain_events(web3, chainId, allEvents, lockersApi)
+    dispatch_chain_events(web3, chainId, allEvents, lockersApi, state)
 
 
 def parse_chain_ids(raw):
@@ -1326,14 +1307,6 @@ def _error_summary(error):
     return text.splitlines()[0] if text else type(error).__name__
 
 
-def _report_failed_sends(chainId):
-    if failed_sends[chainId]:
-        print(
-            f"::warning title=curve-pools chain {chainId}::"
-            f"{failed_sends[chainId]} Telegram message(s) could not be delivered"
-        )
-
-
 def job():
     started = time.monotonic()
     # Validate the dispatch inputs before any GitHub or RPC call.
@@ -1345,66 +1318,36 @@ def job():
     if overlap:
         raise ValueError(f"Chains {sorted(overlap)} are both reset and overridden")
 
-    # config = loadConfigFromFile()
     lockersApi = load_lockers()
 
-    checkpoints = {}
+    state = AlertState(WORKFLOW_NAME, GlobalConstants.BOT_API_KEY, GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID)
     failures = {}
-
     web3_service = get_web3_service()
-    try:
-        for chainId in CHAIN_SCAN_ORDER:
-            # Only once checkpoints are loaded: a run must log a marker per chain.
-            if WORKFLOW_NAME in checkpoints and time.monotonic() - started > RUN_BUDGET_SECONDS:
-                logging.warning(
-                    f"Run budget of {RUN_BUDGET_SECONDS}s spent, chain {chainId} "
-                    "and the next ones keep their checkpoint"
-                )
-                break
-            # One chain must not take the others down: its checkpoint is
-            # committed only once its notifications went out, and a failure
-            # re-emits the previous checkpoint so the next run retries that
-            # window alone.
-            try:
-                web3_service.add_chain(chainId)
-                web3 = web3_service.get_w3(chainId)
-
-                # Get the last block fetched
-                from_block, current_block = get_block_range(
-                    WORKFLOW_NAME,
-                    chainId,
-                    web3,
-                    checkpoints,
-                    defer_commit=True,
-                    max_blocks=MAX_BLOCKS_PER_RUN.get(chainId, DEFAULT_MAX_BLOCKS_PER_RUN),
-                    expected_chain_ids=CHAIN_SCAN_ORDER,
-                    reset_chain_ids=reset_chain_ids,
-                    checkpoint_overrides=checkpoint_overrides,
-                )
-
-                if from_block == 0:
-                    continue
-
-                process_chain(web3, chainId, from_block, current_block, lockersApi)
-            except Exception as e:
-                if WORKFLOW_NAME not in checkpoints:
-                    # No checkpoint could be recovered at all: nothing can be scanned.
-                    raise
-                failures[chainId] = e
-                logging.exception(f"Chain {chainId} failed, keeping its checkpoint")
-                print(f"::error title=curve-pools chain {chainId}::{_error_summary(e)}")
-                commit_block_range(WORKFLOW_NAME, chainId, checkpoints, processed=False)
+    defer_scan = False
+    for index, chainId in enumerate(CHAIN_SCAN_ORDER):
+        if index and not defer_scan and time.monotonic() - started > RUN_BUDGET_SECONDS:
+            logging.warning("Run budget spent, deferring remaining scans until the next run")
+            defer_scan = True
+        try:
+            # A successful run replaces the legacy log source, even for unscanned chains.
+            reset = chainId in reset_chain_ids
+            override = checkpoint_overrides.get(chainId)
+            if defer_scan and not reset and override is None and state.redis.hexists(state.key_for(chainId), "next"):
                 continue
-            finally:
-                _report_failed_sends(chainId)
-
-            commit_block_range(WORKFLOW_NAME, chainId, checkpoints)
-    finally:
-        # Cancelled, timed out or out of budget: every chain not committed yet
-        # re-emits its checkpoint so the next run neither replays the others
-        # nor forgets these.
-        if WORKFLOW_NAME in checkpoints:
-            retain_uncommitted_ranges(WORKFLOW_NAME, CHAIN_SCAN_ORDER, checkpoints)
+            web3_service.add_chain(chainId)
+            web3 = web3_service.get_w3(chainId)
+            from_block, current_block = state.begin(
+                chainId, web3, MAX_BLOCKS_PER_RUN.get(chainId, DEFAULT_MAX_BLOCKS_PER_RUN),
+                reset=reset, override=override,
+            )
+            if defer_scan or from_block > current_block:
+                continue
+            process_chain(web3, chainId, from_block, current_block, lockersApi, state)
+            state.commit()
+        except Exception as e:
+            failures[chainId] = e
+            logging.exception(f"Chain {chainId} failed, keeping its checkpoint")
+            print(f"::error title=curve-pools chain {chainId}::{_error_summary(e)}")
 
     if failures:
         raise RuntimeError(
@@ -1413,19 +1356,8 @@ def job():
         )
 
 
-def _interrupt(signum, _frame):
-    raise KeyboardInterrupt(f"Received signal {signum}")
-
-
 def main():
-    # GitHub cancels with SIGINT then SIGTERM; both must unwind through job()'s
-    # finally so the checkpoints of unprocessed chains are kept.
-    signal.signal(signal.SIGTERM, _interrupt)
-    try:
-        job()
-    except Exception as e:
-        print(e)
-        raise
+    run_bot(job, WORKFLOW_NAME)
 
 
 __name__ == "__main__" and main()

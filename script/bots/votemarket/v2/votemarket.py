@@ -2,12 +2,11 @@ import asyncio
 import logging
 import time
 
-from shared.bot_runner import get_block_range
+from shared.alert_state import AlertState, log_id
 from dotenv import load_dotenv
 from eth_utils import to_checksum_address
 from shared.services.stakedao_api import fetch_gauges_data
 from shared.services.web3_service import get_web3_service
-from shared.communication.telegram import send_telegram_message
 from shared.constants import (
     ZERO_ADDRESS,
     Common,
@@ -20,7 +19,6 @@ from shared.utils.formatters import format_amount
 from shared.utils.globals import (
     getHistoricalTokenPrice,
     load_json,
-    replace_double_quotes_with_single,
 )
 from w3multicall.multicall import W3Multicall
 from web3 import Web3
@@ -137,6 +135,7 @@ async def get_campaigns_created(
         platformContract.events.CampaignCreated(), from_block, to_block, chain_id
     )
 
+    alerts = []
     multicall = W3Multicall(web3)
 
     for log in campaign_created_logs:
@@ -335,12 +334,8 @@ async def get_campaigns_created(
             votersLabel = " & ".join(voterLabels)
             msg += f"Blacklisted : {votersLabel}"
 
-
-        send_telegram_message(
-            GlobalConstants.BOT_VOTEMARKET_API_KEY,
-            GlobalConstants.VOTEMARKET_CHANNEL_ID,
-            replace_double_quotes_with_single(msg),
-        )
+        alerts.append((log_id(log), msg))
+    return alerts
 
 
 async def get_campaigns_increased(
@@ -361,6 +356,7 @@ async def get_campaigns_increased(
         platformContract.events.CampaignUpgradeQueued(), from_block, to_block, chain_id
     )
 
+    alerts = []
     multicall = W3Multicall(web3)
 
     # Fetch campaign data
@@ -504,11 +500,8 @@ async def get_campaigns_increased(
 
         if reward_added > 0:
             msg += f"Reward added : {reward_added_formatted} {symbol} / ${reward_added_price_formatted}"
-        send_telegram_message(
-            GlobalConstants.BOT_VOTEMARKET_API_KEY,
-            GlobalConstants.VOTEMARKET_CHANNEL_ID,
-            replace_double_quotes_with_single(msg),
-        )
+        alerts.append((log_id(log), msg))
+    return alerts
 
 
 def get_all_platforms():
@@ -546,73 +539,36 @@ def get_all_platforms():
 
 
 async def job():
-    checkpoints = {}
+    state = AlertState(
+        WORKFLOW_NAME, GlobalConstants.BOT_VOTEMARKET_API_KEY, GlobalConstants.VOTEMARKET_CHANNEL_ID
+    )
+    platforms, names, gauges_endpoint = get_all_platforms()
+    by_chain = {}
+    for platform in platforms:
+        for chain_id, addresses in platform.items():
+            if addresses and chain_id != 137:
+                by_chain.setdefault(chain_id, []).extend(addresses)
 
-    # Last blocks fetch per chain
-    ALL_PLATFORMS, names, gauges_endpoint = get_all_platforms()
-
-    for platform in ALL_PLATFORMS:
-        for chain_id in platform:
-            if chain_id == 137:
-                continue
-
-            platform_addresses = platform[chain_id]
-            if platform_addresses is None:
-                continue
-
-            if chain_id not in web3_service.w3:
-                web3_service.add_chain(chain_id)
-
-            try:
-                chain_name = Common.chains_ids_to_name[chain_id]
-            except:
-                print(f"Chain id {chain_id} not available")
-                continue
-
-            web3 = web3_service.get_w3(chain_id)
-
-            block_min, block_max = (
-                get_block_range(WORKFLOW_NAME, chain_id, web3, checkpoints)
-            )
-
-            """
-            # Setting block min to a specific timestamp (TEMP)
-            if block_min == 0:
-                block_min = get_closest_block_timestamp(chain_name, 1764082800)
-            """
-
-            print(f"Processing chain {chain_name} ({chain_id}) from block {block_min} to block {block_max}")
-
-
-            if block_min == 0:
-                continue
-
-            for platform_address in platform_addresses:
-                await get_campaigns_created(
-                    web3,
-                    chain_id,
-                    platform_address,
-                    block_min,
-                    block_max,
-                    names,
-                    gauges_endpoint,
+    for chain_id, addresses in by_chain.items():
+        if chain_id not in Common.chains_ids_to_name:
+            logging.warning("Chain id %s not available", chain_id)
+            continue
+        if chain_id not in web3_service.w3:
+            web3_service.add_chain(chain_id)
+        web3 = web3_service.get_w3(chain_id)
+        start, end = state.begin(chain_id, web3, max_blocks=30_000)
+        if start > end:
+            continue
+        logging.info("Processing chain %s from block %s to block %s", chain_id, start, end)
+        for address in addresses:
+            for fetch in (get_campaigns_created, get_campaigns_increased):
+                alerts = await fetch(
+                    web3, chain_id, address, start, end, names, gauges_endpoint
                 )
-
-                # Rate limit
+                for event_id, message in alerts:
+                    state.send([event_id], message)
                 time.sleep(5)
-
-                await get_campaigns_increased(
-                    web3,
-                    chain_id,
-                    platform_address,
-                    block_min,
-                    block_max,
-                    names,
-                    gauges_endpoint,
-                )
-
-                # Rate limit
-                time.sleep(5)
+        state.commit()
 
 
 async def main():

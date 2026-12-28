@@ -7,6 +7,7 @@ import zipfile
 import pytest
 import requests
 
+from bots.curve.pools import main as curve
 from bots.vlcvx_delegation import main as bot
 from shared.constants import GlobalConstants
 from shared.utils.globals import pad_address
@@ -17,6 +18,7 @@ def isolated_bot(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_TOKEN", "fixture-token")
     monkeypatch.setenv("GITHUB_RUN_ID", "3")
+    monkeypatch.setenv("GITHUB_RUN_NUMBER", "3")
     monkeypatch.setenv("PROD", "True")
     monkeypatch.setattr(GlobalConstants, "BOT_API_KEY", "fixture-bot")
     state = {"checkpoint": 900, "head": 1000, "lookup_status": 200, "payloads": []}
@@ -42,15 +44,18 @@ def isolated_bot(monkeypatch, tmp_path):
         if url.endswith("/runs"):
             response.status_code = state["lookup_status"]
             response.json.return_value = {"workflow_runs": [
-                {"id": 3, "conclusion": "failure", "jobs_url": "https://fixture.invalid/current"},
-                {"id": 2, "conclusion": "skipped", "jobs_url": "https://fixture.invalid/skipped"},
-                {"id": 1, "conclusion": "success", "jobs_url": "https://fixture.invalid/previous"},
+                {"id": 3, "run_number": 3, "status": "in_progress", "conclusion": None, "jobs_url": "https://fixture.invalid/current"},
+                {"id": 2, "run_number": 2, "status": "completed", "conclusion": "skipped", "jobs_url": "https://fixture.invalid/skipped"},
+                {"id": 1, "run_number": 1, "status": "completed", "conclusion": "success", "jobs_url": "https://fixture.invalid/previous"},
             ]}
         elif url.endswith("/skipped"):
             response.json.return_value = {"jobs": [{"conclusion": "skipped"}]}
         elif url.endswith("/previous"):
             response.json.return_value = {"jobs": [{"conclusion": "success"}]}
+        elif url.endswith("/runs/1/jobs"):
+            response.json.return_value = {"jobs": []}
         elif url.endswith("/logs"):
+            response.status_code = state.get("archive_status", 200)
             data = io.BytesIO()
             with zipfile.ZipFile(data, "w") as archive:
                 content = "no checkpoint" if state["checkpoint"] is None else f"Chain 1 / last block {state['checkpoint']}"
@@ -80,12 +85,11 @@ def isolated_bot(monkeypatch, tmp_path):
     return state, w3
 
 
-def test_main_recovers_existing_logs_delivers_and_restarts(isolated_bot, caplog):
+def test_main_recovers_existing_logs_delivers_and_restarts(isolated_bot, alert_redis, caplog):
     state, _ = isolated_bot
     bot.main()
-    output = caplog.text
-    state["checkpoint"] = int(re.search(r"Chain 1 / last block (\d+)", output)[1])
-    assert state["checkpoint"] == 999
+    assert alert_redis.hgetall("tg-bot:vlcvx-delegation:1") == {"next": 999}
+    state["lookup_status"] = 503
     assert len(state["payloads"]) == 1
     payload = state["payloads"][0]
     assert payload["chat_id"] == "@SDLiquidLockerBot"
@@ -98,13 +102,36 @@ def test_main_recovers_existing_logs_delivers_and_restarts(isolated_bot, caplog)
     assert "Chain 1 / last block 1009" in caplog.text
 
 
-@pytest.mark.parametrize("failure", ["credentials", "github", "checkpoint", "rpc"])
-def test_main_aborts_before_delivery_on_unavailable_inputs(isolated_bot, monkeypatch, failure):
+def test_curve_first_run_saves_unscanned_chains_before_losing_legacy_markers(isolated_bot, alert_redis, monkeypatch):
+    state, w3 = isolated_bot
+    starts = {42161: 600, 8453: 710, 10: 720, 252: 730, 324: 740, 56: 750}
+    state["extra_checkpoint"] = "".join(f"\nChain {c} / last block {b}" for c, b in starts.items())
+    service = MagicMock()
+    service.get_w3.return_value = w3
+    monkeypatch.setattr(curve, "get_web3_service", lambda: service)
+    monkeypatch.setattr(curve, "load_lockers", lambda: [])
+    scanned = {}
+    monkeypatch.setattr(curve, "process_chain", lambda w, c, start, *_: scanned.update({c: start}))
+    monkeypatch.setattr(curve, "RUN_BUDGET_SECONDS", -1)
+    curve.job()
+    assert scanned == {1: 900}
+
+    state["lookup_status"] = 503
+    monkeypatch.setattr(curve, "RUN_BUDGET_SECONDS", 900)
+    scanned.clear()
+    curve.job()
+    assert scanned == starts
+
+
+@pytest.mark.parametrize("failure", ["credentials", "github", "expired", "checkpoint", "rpc"])
+def test_main_aborts_before_delivery_on_unavailable_inputs(isolated_bot, alert_redis, monkeypatch, failure):
     state, w3 = isolated_bot
     if failure == "credentials":
         monkeypatch.delenv("GITHUB_TOKEN")
     elif failure == "github":
         state["lookup_status"] = 503
+    elif failure == "expired":
+        state["archive_status"] = 410
     elif failure == "checkpoint":
         state["checkpoint"] = None
     else:
@@ -112,6 +139,87 @@ def test_main_aborts_before_delivery_on_unavailable_inputs(isolated_bot, monkeyp
     with pytest.raises((KeyError, RuntimeError, ConnectionError)):
         bot.main()
     assert state["payloads"] == []
+
+
+@pytest.mark.parametrize("name", ["asdcrv", "vlsdt"])
+def test_activity_retry_keeps_distinct_logs_from_one_transaction(isolated_bot, alert_redis, monkeypatch, name):
+    from eth_abi import encode
+    from bots.asdcrv import main as lending
+    from bots.vlsdt import main as staking
+    from shared import alert_state
+
+    state, w3 = isolated_bot
+    if name == "asdcrv":
+        module, topic = lending, lending.TOPIC_REMOVE_COLLATERAL
+        state["extra_checkpoint"] = "\nChain 42161 / last block 600"
+        block = 610
+    else:
+        module, topic = staking, staking.TOPIC_WITHDRAWN
+        monkeypatch.setattr(staking, "get_single_token_price", lambda *args: 1)
+        block = 910
+    user = pad_address("0x" + "ab" * 20)
+    logs = [{"transactionHash": "0xabcd", "blockNumber": hex(block), "logIndex": index,
+             "topics": [topic, user, user], "data": "0x" + encode(["uint256"], [amount * 10**18]).hex()}
+            for index, amount in [("0x", 13), ("0x0", 13), ("0x1", 29)]]
+    service = MagicMock()
+    service.get_w3.return_value = w3
+    monkeypatch.setattr(module, "get_web3_service", lambda chain: service)
+    monkeypatch.setattr(module, "is_safe_multisig", lambda *args: False)
+    monkeypatch.setattr(module, "get_logs_by_address_and_topics",
+                        lambda address, start, end, topics, *args: logs if topics["0"] == topic and start <= block <= end else [])
+    send = MagicMock(side_effect=[True, False, True])
+    monkeypatch.setattr(alert_state, "send_telegram_message", send)
+    with pytest.raises(RuntimeError, match="Telegram"):
+        module.job()
+    state["lookup_status"] = 503
+    module.job()
+    module.job()
+    first, second, retry = [call.args[2] for call in send.call_args_list]
+    assert "13" in first and "29" in second and second == retry
+
+
+def test_daily_recap_retries_only_missing_sections_and_resets_at_midnight(alert_redis, monkeypatch):
+    from datetime import date
+    from shared import alert_state
+
+    clock = MagicMock()
+    clock.now.return_value.date.return_value = date(2026, 12, 28)
+    monkeypatch.setattr(alert_state, "datetime", clock)
+    sent = {}
+    alert_redis.__enter__.return_value = alert_redis
+    alert_redis.get.side_effect = sent.get
+    alert_redis.set.side_effect = lambda key, value, ex: sent.update({key: value})
+    send = MagicMock(side_effect=[True, False, True, True])
+    monkeypatch.setattr(alert_state, "send_telegram_message", send)
+    alert_state.send_daily("lockers", "13 SDT")
+    with pytest.raises(RuntimeError, match="Telegram"):
+        alert_state.send_daily("morpho", "TVL")
+    alert_state.send_daily("lockers", "14 SDT")
+    alert_state.send_daily("morpho", "TVL")
+    clock.now.return_value.date.return_value = date(2026, 12, 29)
+    alert_state.send_daily("lockers", "14 SDT")
+    assert [call.args[2] for call in send.call_args_list] == ["13 SDT", "TVL", "TVL", "14 SDT"]
+
+
+def test_incentives_stop_on_missing_history_or_failed_receipt(monkeypatch):
+    from bots.votemarket_incentives import main as incentives
+
+    client = MagicMock()
+    client.get.return_value = None
+    monkeypatch.setattr(incentives, "get_redis_client", lambda: client)
+    monkeypatch.setattr(incentives, "load_gauge_data", lambda: {})
+    monkeypatch.setattr(incentives, "load_gauge_tvls", lambda: {})
+    monkeypatch.setattr(incentives, "fetch_incentives", lambda: [{"id": 2}, {"id": 3}])
+    send = MagicMock(return_value=True)
+    monkeypatch.setattr(incentives, "send_incentive_notification", send)
+    with pytest.raises(RuntimeError, match="Missing incentive history"):
+        incentives.job()
+    send.assert_not_called()
+    client.get.return_value = "[1]"
+    client.set.side_effect = ConnectionError("Redis unavailable")
+    with pytest.raises(ConnectionError):
+        incentives.job()
+    assert [call.args[0]["id"] for call in send.call_args_list] == [2]
 
 
 @pytest.mark.parametrize("catalog_failure", [None, "http", "json", "malformed", "empty"])
@@ -231,8 +339,8 @@ def test_incentives_partial_delivery_and_restart(monkeypatch, catalog_failure):
     assert attempts == prices == ["curve", "fxn", "yb", "fxn", "unknown"]
 
 
-@pytest.mark.parametrize("handler", ["manageTokenEchange", "manageAddLiquidity", "manageRemoveLiquidity", "manageRemoveLiquidityOneCoin"])
-def test_pool_api_and_compact_fallback_deliver_identical_messages(monkeypatch, handler):
+@pytest.mark.parametrize("kind", ["TOKEN_EXCHANGE", "ADD_LIQUIDITY", "REMOVE_LIQUIDITY", "REMOVE_LIQUIDITY_ONE_COIN"])
+def test_pool_api_and_compact_fallback_format_identical_messages(monkeypatch, kind, isolated_bot, alert_redis):
     import copy
     import json
     from pathlib import Path
@@ -260,35 +368,33 @@ def test_pool_api_and_compact_fallback_deliver_identical_messages(monkeypatch, h
     monkeypatch.setattr(requests, "get", unavailable)
     fallback_pools = pools.get_pools_from_api()
     assert len(fallback_pools) == 5480
-    w3 = MagicMock()
+    state, w3 = isolated_bot
     w3.eth.get_transaction.return_value = {"from": "0x00000000000000000000000000000000000000A1"}
     w3.eth.call.return_value = b""
     w3.eth.contract.return_value.functions.balanceOf.return_value.call.return_value = 10**18
     w3.eth.contract.return_value.functions.coins.return_value.call.return_value = pool["coins"][0]["address"]
     amounts = [100000 * 10**int(c["decimals"]) for c in pool["coins"]]
-    event = {"blockNumber": 100, "transactionHash": bytes.fromhex("ab" * 32),
+    event = {"type": pools.EVENT_TYPES[kind], "address": pool["address"], "logIndex": 7,
+             "transactionHash": bytes.fromhex("ab" * 32),
              "args": {"sold_id": 0, "bought_id": 1, "tokens_sold": amounts[0],
                       "tokens_bought": amounts[1], "token_amounts": amounts,
                       "token_id": 0, "coin_amount": amounts[0]}}
-    monkeypatch.setenv("PROD", "True")
-    monkeypatch.setattr(GlobalConstants, "BOT_API_KEY", "fixture-bot")
-    payloads = []
-
-    def post(url, **kwargs):
-        assert url == "https://api.telegram.org/botfixture-bot/sendMessage"
-        payloads.append(kwargs["json"])
-        reply = requests.Response()
-        reply.status_code = 200
-        return reply
-
-    monkeypatch.setattr(requests, "post", post)
+    service = MagicMock()
+    service.get_w3.return_value = w3
+    monkeypatch.setattr(pools, "get_web3_service", lambda: service)
+    monkeypatch.setattr(pools, "CHAIN_SCAN_ORDER", [1])
+    monkeypatch.setattr(pools, "load_lockers", lambda: [])
+    monkeypatch.setattr(pools, "get_pools_from_api", MagicMock(side_effect=[api_pools, fallback_pools]))
+    monkeypatch.setattr(pools, "collect_chain_events", lambda w, c, start, end: [dict(event, blockNumber=start)])
     monkeypatch.setattr("shared.communication.telegram.time.sleep", lambda seconds: None)
-    for data in [api_pools, fallback_pools]:
-        getattr(pools, handler)(w3, pool["address"], event, data, "ethereum", 1)
-    assert len(payloads) == 2
-    assert "/tx/0x" + "ab" * 32 in payloads[0]["text"]
-    assert payloads[0] == payloads[1]
-    assert payloads[0]["chat_id"] == "@SDLiquidLockerBot"
+    alert_redis.hsetnx("tg-bot:curve-pools:1", "next", 100)
+    for head in (102, 103):
+        state["head"] = head
+        pools.job()
+    first, fallback = state["payloads"]
+    assert "/tx/0x" + "ab" * 32 in first["text"]
+    assert first["chat_id"] == "@SDLiquidLockerBot"
+    assert first == fallback
 
 
 def test_native_web3_keeps_rpc_fallback_and_poa(monkeypatch):
@@ -322,8 +428,123 @@ def test_native_web3_keeps_rpc_fallback_and_poa(monkeypatch):
 
 
 
+def test_morpho_retry_groups_position_and_skips_confirmed_logs(isolated_bot, alert_redis, monkeypatch):
+    from eth_abi import encode
+    from bots.morpho import main as morpho
+    from shared import alert_state
+
+    state, w3 = isolated_bot
+    market = SimpleNamespace(
+        id_hex="0x" + "12" * 32, collateral_symbol="PYcrvUSD", loan_symbol="frxUSD",
+        collateral_decimals=18, loan_decimals=18, collateral_apr=0.1083, is_stakedao_collateral=True,
+    )
+    user = "0x" + "35" * 20
+    tx = "0x" + "ab" * 32
+    borrow = {
+        "transactionHash": tx, "blockNumber": "0x38e", "logIndex": "0x10",
+        "topics": [morpho.TOPIC_BORROW, market.id_hex, pad_address(user)],
+        "data": "0x" + encode(["address", "uint256", "uint256"], [user, 38979 * 10**18, 12]).hex(),
+    }
+    collateral = {
+        "transactionHash": tx, "blockNumber": "0x38e", "logIndex": "0xf",
+        "topics": [morpho.TOPIC_SUPPLY_COLLATERAL, market.id_hex, pad_address(user), pad_address(user)],
+        "data": "0x" + encode(["uint256"], [44665 * 10**18]).hex(),
+    }
+    logs = {
+        morpho.TOPIC_BORROW: [borrow, borrow, dict(borrow, transactionHash="0xbeef", logIndex="0x11")],
+        morpho.TOPIC_SUPPLY_COLLATERAL: [collateral],
+    }
+    monkeypatch.setattr(morpho, "get_logs_by_address_and_topics", lambda a, lo, hi, t, c: logs.get(t["0"], []))
+    monkeypatch.setattr(morpho, "get_web3_service", lambda chain: SimpleNamespace(get_w3=lambda _: w3))
+    monkeypatch.setattr(morpho, "VAULTS", [])
+    monkeypatch.setattr(morpho, "fetch_stakedao_aprs", lambda: {})
+    monkeypatch.setattr(morpho, "get_active_markets", lambda *a, **kw: {market.id_hex: market})
+    api = SimpleNamespace(get_markets_borrow_apy_batch=lambda ids: {market.id_hex: 0.099})
+    monkeypatch.setattr(morpho, "get_morpho_api_service", lambda: api)
+    monkeypatch.setattr(morpho.time, "sleep", lambda _: None)
+    attempts = []
+
+    def send(token, channel, message):
+        attempts.append(message)
+        return len(attempts) != 2
+
+    monkeypatch.setattr(alert_state, "send_telegram_message", send)
+    with pytest.raises(RuntimeError, match="Telegram"):
+        morpho.job()
+    first, failed = attempts
+    assert first.index("Deposited 44,665.00") < first.index("Borrowed 38,979.00")
+    assert first.count("Borrowed") == first.count("User:") == first.count("Borrow APY") == 1
+    assert tx in first and "0xbeef" in failed
+    state["lookup_status"] = 503
+    state["head"] -= 1
+    with pytest.raises(RuntimeError, match="behind"):
+        morpho.job()
+    state["head"] += 2
+    morpho.job()
+    assert attempts == [first, failed, failed]
+
+
+@pytest.mark.parametrize("failure", ["redis", "stale_page", "stale_marker"])
+def test_no_bootstrap_from_unverified_state(isolated_bot, alert_redis, monkeypatch, failure):
+    from shared.alert_state import AlertState
+
+    state, w3 = isolated_bot
+    if failure == "redis":
+        alert_redis.hgetall.side_effect = ConnectionError("Redis unavailable")
+    elif failure == "stale_page":
+        monkeypatch.setenv("GITHUB_RUN_NUMBER", "68560")
+    else:
+        state.update(checkpoint=26721048, head=26728499)
+    with pytest.raises((ConnectionError, RuntimeError)):
+        AlertState("morpho", "fixture-bot", "@chat").begin(1, w3, 300)
+    if failure != "stale_marker":
+        assert not any(url.endswith("/logs") for url in state.get("reads", []))
+    if failure != "redis":
+        assert not alert_redis.hgetall("tg-bot:morpho:1")
+    else:
+        assert not state.get("reads")
+
+
+def test_votemarket_retries_only_unconfirmed_campaigns(isolated_bot, alert_redis, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from bots.votemarket.v2 import votemarket as vm
+    from shared import alert_state
+
+    state, w3 = isolated_bot
+    address = "0x" + "11" * 20
+    state["extra_checkpoint"] = "\nChain 42161 / last block 600"
+    monkeypatch.setattr(vm, "web3_service", SimpleNamespace(w3={42161: w3}, get_w3=lambda _: w3))
+    monkeypatch.setattr(vm, "get_all_platforms", lambda: ([{42161: [address]}], {address: "Curve"}, {address: "curve"}))
+    logs = [{
+        "transactionHash": b"a" * 32, "logIndex": index,
+        "args": {"campaignId": campaign, "rewardToken": address, "gauge": address,
+                 "numberOfPeriods": 2, "totalRewardAmount": 59538 * 10**16},
+    } for index, campaign in [(18, 2264), (19, 2265)]]
+    created = w3.eth.contract.return_value.events.CampaignCreated.return_value
+    monkeypatch.setattr(vm, "fetch_event_logs", lambda event, *args: logs if event is created else [])
+    monkeypatch.setattr(vm, "get_gauge_info", AsyncMock(return_value=("USD3/frxUSD", 1)))
+    monkeypatch.setattr(vm, "fetch_token_price", lambda *args: 0.37)
+    multicall = MagicMock()
+    multicall.return_value.call.return_value = [18, "WFRAX", vm.ZERO_ADDRESS, [], False] * 2
+    monkeypatch.setattr(vm, "W3Multicall", multicall)
+    monkeypatch.setattr(vm.time, "sleep", lambda _: None)
+    attempts = []
+
+    def send(token, channel, message):
+        attempts.append(re.search(r"campaign (\d+)", message)[1])
+        return len(attempts) != 2
+
+    monkeypatch.setattr(alert_state, "send_telegram_message", send)
+    with pytest.raises(RuntimeError, match="Telegram"):
+        asyncio.run(vm.job())
+    monkeypatch.setattr(vm, "fetch_token_price", lambda *args: 0.33)
+    asyncio.run(vm.job())
+    assert attempts == ["2264", "2265", "2265"]
+
+
 @pytest.mark.parametrize("rpc_fails", [False, True])
-def test_votemarket_multichain_recovers_logs_once_per_run(isolated_bot, monkeypatch, caplog, rpc_fails):
+def test_votemarket_multichain_imports_logs_only_once(isolated_bot, alert_redis, monkeypatch, caplog, rpc_fails):
     import asyncio
     from bots.votemarket.v2 import votemarket
 
@@ -367,13 +588,16 @@ def test_votemarket_multichain_recovers_logs_once_per_run(isolated_bot, monkeypa
     assert sum(method == "eth_getLogs" for method, _ in rpc_calls) == 6
     assert state["payloads"] == []
     state["reads"].clear()
+    state["checkpoint"] = 10  # stale logs must never be consulted again
+    rpc_calls.clear()
     asyncio.run(votemarket.main())
-    assert sum(url.endswith("/logs") for url in state["reads"]) == 1
+    assert not state["reads"]
+    assert not any(method == "eth_getLogs" for method, _ in rpc_calls)
 
 
 
 @pytest.mark.parametrize("rpc_fails", [False, True])
-def test_votemarket_scans_only_active_platforms(isolated_bot, monkeypatch, rpc_fails):
+def test_votemarket_scans_only_active_platforms(isolated_bot, alert_redis, monkeypatch, rpc_fails):
     import asyncio
     from web3 import Web3
     from web3.providers import BaseProvider
@@ -419,7 +643,7 @@ def test_votemarket_scans_only_active_platforms(isolated_bot, monkeypatch, rpc_f
     assert state["payloads"] == []
 
 
-def test_lockers_native_event_scans(isolated_bot, monkeypatch, caplog):
+def test_lockers_native_event_scans(isolated_bot, alert_redis, monkeypatch, caplog):
     from web3 import Web3
     from web3.providers import BaseProvider
     from bots.curve.pools import main as pools
@@ -430,12 +654,13 @@ def test_lockers_native_event_scans(isolated_bot, monkeypatch, caplog):
     class Provider(BaseProvider):
         def make_request(self, method, params):
             rpc_calls.append((method, params))
-            result = {"eth_getBlockByNumber": {"number": "0x3e8"}, "eth_chainId": "0x1", "eth_getLogs": []}[method]
+            result = {"eth_getBlockByNumber": {"number": hex(state["head"])}, "eth_chainId": "0x1", "eth_getLogs": []}[method]
             return {"jsonrpc": "2.0", "id": 1, "result": result}
 
     service = MagicMock()
     service.get_w3.return_value = Web3(Provider())
-    chains = list(GlobalConstants.CHAIN_ID_TO_PUBLIC_RPC)
+    chains = pools.CHAIN_SCAN_ORDER
+    state["head"] = 1500
     state["extra_checkpoint"] = "".join(f"\nChain {chain} / last block 900" for chain in chains if chain != 1)
     monkeypatch.setattr(pools, "get_web3_service", lambda: service)
     monkeypatch.setattr(pools, "load_lockers", lambda: [])
@@ -491,11 +716,12 @@ def test_onlyboost_native_scans_preserve_redis(isolated_bot, monkeypatch, caplog
     if rpc_fails:
         assert records == {"1": "900", "42161": "900", "146": "900"}
     else:
-        assert records == {"1": "999", "42161": "901", "146": "971"}
-        assert len(rpc_calls) == 6
+        assert records == {"1": "999", "42161": "900", "146": "971"}
+        assert len(rpc_calls) == 4
         assert "failed, skipping" not in caplog.text
         onlyboost.main()
-        assert records == {"1": "1000", "42161": "902", "146": "972"}
+        assert records == {"1": "999", "42161": "900", "146": "971"}
+        assert len(rpc_calls) == 4
     assert state["payloads"] == []
 
 
@@ -551,6 +777,7 @@ def test_native_rpc_log_limit_failover(monkeypatch, unavailable):
     (24, None, False),
     (2, None, True),
     (2, "telegram", False),
+    (2, "snapshot", False),
     (24, "rpc", False),
 ])
 def test_vote_reminder_resumes_existing_state_and_retries(
@@ -645,7 +872,7 @@ def test_vote_reminder_resumes_existing_state_and_retries(
             assert payload["chat_id"] == "@StakedaoVoteReminder"
             assert payload["parse_mode"] == "html"
             is_onchain = "Convex Curve (on-chain)" in payload["text"]
-            status = 503 if is_onchain and state["failure"] == "telegram" else 200
+            status = 503 if state["failure"] == ("telegram" if is_onchain else "snapshot") else 200
             state["payloads"].append((payload, status))
             data = {"ok": status == 200}
         else:
@@ -687,10 +914,12 @@ def test_vote_reminder_resumes_existing_state_and_retries(
 
     monkeypatch.setattr(requests.sessions.Session, "send", send)
     reminder.main()
-    assert values[snapshot_key] == str(now)
-    assert values[onchain_key] == str(now - 120 if failure else now)
+    assert values[snapshot_key] == str(now - 60 if failure == "snapshot" else now)
+    assert values[onchain_key] == str(now - 120 if failure in ("telegram", "rpc") else now)
     assert (get(sent_key) is not None) == (failure != "telegram")
 
+    # Replay the original Snapshot window, including any confirmed reminders.
+    values[snapshot_key] = str(now - 60)
     state.update(now=now + 301, failure=None)
     reminder.main()
     assert values[snapshot_key] == values[onchain_key] == str(now + 301)

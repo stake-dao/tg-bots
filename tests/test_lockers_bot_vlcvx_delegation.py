@@ -81,7 +81,7 @@ def test_delegation_message_reports_gauge_and_dao_separately(
     web3, monkeypatch
 ):
     sent = []
-    monkeypatch.setattr(lockers_bot, "_send", sent.append)
+    monkeypatch.setattr(lockers_bot, "send_daily", lambda section, text: sent.append(text))
 
     lockers_bot._send_vlcvx_delegations(web3)
 
@@ -95,7 +95,7 @@ def test_delegation_message_reports_gauge_and_dao_separately(
 def test_delegation_message_is_skipped_when_the_reads_fail(monkeypatch):
     """A failed RPC must not post a misleading '0 delegated' line."""
     sent = []
-    monkeypatch.setattr(lockers_bot, "_send", sent.append)
+    monkeypatch.setattr(lockers_bot, "send_daily", lambda section, text: sent.append(text))
     monkeypatch.setattr(
         lockers_bot,
         "fetch_vlcvx_delegations",

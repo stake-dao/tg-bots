@@ -14,17 +14,16 @@ from typing import Dict, List, NamedTuple, Optional
 
 from bots.morpho.markets import MarketMetadata, fetch_stakedao_aprs, get_active_markets
 from shared.services.morpho_api import format_supply_apy, get_morpho_api_service
-from shared.bot_runner import get_block_range
+from shared.alert_state import AlertState, log_id, log_number
 from dotenv import load_dotenv
 from shared.services.etherscan_service import get_logs_by_address_and_topics
 from shared.services.web3_service import get_web3_service
 from shared.address import format_eth_address
-from shared.communication.telegram import send_telegram_message
-from shared.constants import Common, ContractRegistry, GlobalConstants
+from shared.constants import ContractRegistry, GlobalConstants
 from shared.utils.formatters import format_amount
 from shared.utils.safe import format_user_info, is_safe_multisig
 from bots.utils.telegram_format import format_activity_header
-from shared.utils.globals import decode_hex_data, replace_double_quotes_with_single
+from shared.utils.globals import decode_hex_data
 from web3 import Web3
 
 load_dotenv()
@@ -249,6 +248,36 @@ def format_market_header(market: MarketMetadata) -> str:
     )
 
 
+def activity(log, message, *, position=None, header="", footer=""):
+    return {
+        "id": log_id(log), "tx": log["transactionHash"], "message": message,
+        "order": (log_number(log["blockNumber"]), log_number(log["logIndex"])),
+        "position": position, "header": header, "footer": footer,
+    }
+
+
+def pending_alerts(events, sent):
+    """Keep each action in log order, sharing context only for the same position."""
+    transactions = {}
+    for event in sorted(events, key=lambda e: e["order"]):
+        if event["id"] not in sent:
+            transactions.setdefault(event["tx"], {})[event["id"]] = event
+
+    for transaction in transactions.values():
+        ids, text, footer, position = [], "", "", None
+        for event_id, event in transaction.items():
+            section = event["header"] + event["message"]
+            combined = text + footer + "\n\n" + section if ids else section
+            if position and position == event["position"]:
+                combined = text + event["message"]
+            if ids and len(combined) + len(event["footer"]) > 4096:
+                yield ids, text + footer
+                ids, combined = [], section
+            ids.append(event_id)
+            text, footer, position = combined, event["footer"], event["position"]
+        yield ids, text + footer
+
+
 # =============================================================================
 # Vault Event Fetchers
 # =============================================================================
@@ -308,7 +337,7 @@ def fetch_vault_deposits(
         message += format_user_info(owner, executor, is_safe, ETHERSCAN_URL)
         message += f"Links: <a href='{vault.morpho_url}'>Vault</a> | <a href='{ETHERSCAN_URL}/tx/{tx_hash}'>Tx</a>"
 
-        events.append({"message": message, "blockNumber": log["blockNumber"]})
+        events.append(activity(log, message))
 
     return events
 
@@ -363,7 +392,7 @@ def fetch_vault_withdrawals(
         message += format_user_info(owner, executor, is_safe, ETHERSCAN_URL)
         message += f"Links: <a href='{vault.morpho_url}'>Vault</a> | <a href='{ETHERSCAN_URL}/tx/{tx_hash}'>Tx</a>"
 
-        events.append({"message": message, "blockNumber": log["blockNumber"]})
+        events.append(activity(log, message))
 
     return events
 
@@ -420,7 +449,7 @@ def fetch_vault_reallocations(
             log["transactionHash"],
             {
                 "sender": "0x" + log["topics"][1][-40:],
-                "blockNumber": log["blockNumber"],
+                "log": log,
                 "adapters": set(),
             },
         )
@@ -456,7 +485,7 @@ def fetch_vault_reallocations(
         message += format_user_info(sender, executor, is_safe, ETHERSCAN_URL)
         message += f"Links: <a href='{vault.morpho_url}'>Vault</a> | <a href='{ETHERSCAN_URL}/tx/{tx_hash}'>Tx</a>"
 
-        events.append({"message": message, "blockNumber": entry["blockNumber"]})
+        events.append(activity(entry["log"], message))
 
     return events
 
@@ -521,15 +550,15 @@ def fetch_market_events(
 
         borrow_apr = borrow_apys.get(market.id_hex) if borrow_apys else None
 
-        message = format_market_header(market)
-        message += f"{config.emoji} {config.verb} {formatted_assets} {symbol}{config.suffix}\n"
+        action = f"{config.emoji} {config.verb} {formatted_assets} {symbol}{config.suffix}\n"
         apr_line = format_apr_line(market.collateral_apr, borrow_apr)
-        if apr_line:
-            message += f"{apr_line}\n"
-        message += format_user_info(on_behalf, executor, is_safe, ETHERSCAN_URL)
-        message += f"Links: <a href='{MORPHO_MARKET_URL}/{market.id_hex}'>Market</a> | <a href='{ETHERSCAN_URL}/tx/{tx_hash}'>Tx</a>"
-
-        events.append({"message": message, "blockNumber": log["blockNumber"]})
+        footer = f"{apr_line}\n" if apr_line else ""
+        footer += format_user_info(on_behalf, executor, is_safe, ETHERSCAN_URL)
+        footer += f"Links: <a href='{MORPHO_MARKET_URL}/{market.id_hex}'>Market</a> | <a href='{ETHERSCAN_URL}/tx/{tx_hash}'>Tx</a>"
+        events.append(activity(
+            log, action, position=(market.id_hex, on_behalf),
+            header=format_market_header(market), footer=footer,
+        ))
 
     return events
 
@@ -599,7 +628,7 @@ def fetch_liquidations(
         message += liquidator_line
         message += f"Links: <a href='{MORPHO_MARKET_URL}/{market.id_hex}'>Market</a> | <a href='{ETHERSCAN_URL}/tx/{tx_hash}'>Tx</a>"
 
-        events.append({"message": message, "blockNumber": log["blockNumber"]})
+        events.append(activity(log, message))
 
     return events
 
@@ -613,14 +642,9 @@ def job():
     web3_service = get_web3_service(1)
     web3 = web3_service.get_w3(1)
 
-    from_block, current_block = get_block_range(WORKFLOW_NAME, 1, web3)
-
-    # TEMP
-    # from_block = 24683889
-    # current_block = 24683900
-
-    if from_block == 0:
-        logging.info("No previous block found, skipping")
+    state = AlertState(WORKFLOW_NAME, GlobalConstants.BOT_API_KEY, GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID)
+    from_block, current_block = state.begin(1, web3, max_blocks=300)
+    if from_block > current_block:
         return
 
     logging.info(f"Fetching events from block {from_block} to {current_block}")
@@ -718,35 +742,13 @@ def job():
         logging.info(f"  Liquidations: {len(liquidations)}")
         all_events.extend(liquidations)
 
-    # Sort by block number
-    all_events.sort(
-        key=lambda x: int(x["blockNumber"], 16)
-        if isinstance(x["blockNumber"], str)
-        else x["blockNumber"]
-    )
-
-    logging.info(f"Total events to send: {len(all_events)}")
-
-    # Send messages with rate limit handling
-    for i, event in enumerate(all_events):
-        send_telegram_message(
-            GlobalConstants.BOT_API_KEY,
-            GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID,
-            replace_double_quotes_with_single(event["message"]),
-            parse_mode="HTML",
-        )
-        """ TESTING ONLY
-        send_telegram_message(
-            Common.TEST_TELEGRAM_API_KEY,
-            Common.TEST_TELEGRAM_CHAT_ID,
-            replace_double_quotes_with_single(event["message"]),
-            parse_mode="HTML",
-        )
-        END TESTING ONLY """
-
-        # Add delay between messages to avoid Telegram rate limits
-        if i < len(all_events) - 1:
+    alerts = list(pending_alerts(all_events, state.sent))
+    logging.info("Total alerts to send: %s (%s events)", len(alerts), len(all_events))
+    for i, (event_ids, message) in enumerate(alerts):
+        if i:
             time.sleep(1.5)
+        state.send(event_ids, message)
+    state.commit()
 
 
 def main():

@@ -91,14 +91,9 @@ class TestCheckpoints:
         with pytest.raises(ConnectionError):
             ob.load_checkpoints_from_redis()
 
-    def test_save_failure_does_not_raise(self, broken_redis):
-        ob.save_checkpoint_to_redis(1, 123)
-
-    def test_save_failure_raises_when_fail_loud(self, broken_redis):
-        # Bootstrap writes must fail loud: a silently lost bootstrap
-        # checkpoint skips every block until the next bootstrap.
+    def test_save_failure_raises(self, broken_redis):
         with pytest.raises(ConnectionError):
-            ob.save_checkpoint_to_redis(1, 123, fail_loud=True)
+            ob.save_checkpoint_to_redis(1, 123)
 
 
 class TestEventId:
@@ -121,11 +116,13 @@ class TestSeenEvents:
         assert ob.is_event_seen(event_id) is True
         assert fake_redis.expirations[ob.REDIS_SEEN_KEY] == ob.REDIS_SEEN_TTL
 
-    def test_redis_failure_defaults_to_not_seen(self, broken_redis):
-        assert ob.is_event_seen("whatever") is False
+    def test_redis_failure_is_not_an_unseen_event(self, broken_redis):
+        with pytest.raises(ConnectionError):
+            ob.is_event_seen("whatever")
 
-    def test_mark_failure_does_not_raise(self, broken_redis):
-        ob.mark_event_seen("whatever")
+    def test_mark_failure_raises(self, broken_redis):
+        with pytest.raises(ConnectionError):
+            ob.mark_event_seen("whatever")
 
 
 class TestProcessVaultEventDedup:

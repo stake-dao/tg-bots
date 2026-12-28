@@ -12,8 +12,8 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from shared.address import format_eth_address
-from shared.bot_runner import get_block_range, run_bot, setup_bot
-from shared.communication.telegram import send_telegram_message
+from shared.alert_state import AlertState, log_id
+from shared.bot_runner import run_bot, setup_bot
 from shared.constants import ContractRegistry, GlobalConstants
 from shared.services.etherscan_service import get_logs_by_address_and_topics
 from shared.services.price_service import get_single_token_price
@@ -241,21 +241,19 @@ def _weight_epoch(vlcvx_contract, now: int) -> int:
 def job():
     web3 = get_web3_service(CHAIN_ID)
     w3 = web3.get_w3(CHAIN_ID)
-    from_block, current_block = get_block_range(WORKFLOW_NAME, CHAIN_ID, w3)
-
-    if from_block == 0:
+    state = AlertState(WORKFLOW_NAME, GlobalConstants.BOT_API_KEY, GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID)
+    from_block, current_block = state.begin(CHAIN_ID, w3, max_blocks=300)
+    if from_block > current_block:
         return
 
     logs = _fetch_delegate_set_logs(
         from_block, current_block, {"0": TOPIC_DELEGATE_SET}
     )
-    if not logs:
-        return
-
     transitions = _stake_dao_transitions(
         logs, lambda user: _last_delegate_before(user, from_block)
     )
     if not transitions:
+        state.commit()
         return
 
     vlcvx_contract = web3.get_contract(
@@ -274,6 +272,9 @@ def job():
     )
 
     for log, user, kind, delegate in transitions:
+        event_id = log_id(log)
+        if event_id in state.sent:
+            continue
         tx_hash = log["transactionHash"]
         # The user's own vlCVX weight, not the Delegation contract's copy of
         # it: that copy is wiped when the user leaves, so a removal would
@@ -294,9 +295,8 @@ def job():
                 f"{format_eth_address(delegate, ens_instance=w3.ens)}</a>\n"
             )
 
-        send_telegram_message(
-            GlobalConstants.BOT_API_KEY,
-            GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID,
+        state.send(
+            [event_id],
             _build_message(
                 kind,
                 tx_hash,
@@ -306,6 +306,7 @@ def job():
                 total_line,
             ),
         )
+    state.commit()
 
 
 def main():

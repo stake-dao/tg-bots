@@ -488,12 +488,8 @@ async def fetch_ending_proposals(session, space: str, start_threshold: int, end_
     
     params = {"space": space, "start_threshold": start_threshold, "end": end_timestamp}
     
-    try:
-        data = await session.execute(query, variable_values=params)
-        return data.get("proposals", [])
-    except Exception as e:
-        logging.error(f"Error fetching ending proposals for {space}: {e}")
-        return []
+    data = await session.execute(query, variable_values=params)
+    return data["proposals"]
 
 async def fetch_newly_active_proposals(session, space: str, start_after: int, start_before: int) -> List[Dict[str, Any]]:
     """
@@ -640,15 +636,13 @@ async def has_delegation_voted(session, proposal_id: str, voter_address: str) ->
         logging.error(f"Error checking vote for {proposal_id}: {e}")
         return False
 
-async def process_reminder_proposal(session, proposal: Dict[str, Any], semaphore: asyncio.Semaphore, alert_config: Dict[str, Any], redis_client=None) -> bool:
+async def process_reminder_proposal(session, proposal: Dict[str, Any], semaphore: asyncio.Semaphore, alert_config: Dict[str, Any], redis_client) -> bool:
     """
     Processes a proposal that is about to end (Reminder logic).
     Checks if we voted, and alerts if not.
 
     Returns False only when a due reminder could not be delivered, so the
-    on-chain flow can keep its watermark and retry next run. Snapshot
-    callers don't pass redis_client and keep the historical fire-and-forget
-    behavior (no idempotence key, result ignored).
+    corresponding flow can keep its watermark and retry next run.
     """
     proposal_id = proposal["id"]
     proposal_title = proposal['title']
@@ -658,13 +652,10 @@ async def process_reminder_proposal(session, proposal: Dict[str, Any], semaphore
 
     is_onchain = "platform_address" in proposal
 
-    # Idempotence (on-chain only): if this exact reminder already went out
-    # during a partially-failed run, don't send it again on the retry.
-    sent_key = None
-    if is_onchain and redis_client is not None:
-        sent_key = f"{ONCHAIN_SENT_PREFIX}:{proposal_id}:{alert_config['hours']}h"
-        if redis_client.get(sent_key):
-            return True
+    prefix = ONCHAIN_SENT_PREFIX if is_onchain else "delegation_reminder_snapshot_sent"
+    sent_key = f"{prefix}:{proposal_id}:{alert_config['hours']}h"
+    if redis_client.get(sent_key):
+        return True
 
     # Check if we already voted (Convex on-chain platforms use getVote,
     # Snapshot spaces use the GraphQL votes query)
@@ -714,8 +705,10 @@ async def process_reminder_proposal(session, proposal: Dict[str, Any], semaphore
     # run holds the lock, only report success if its delivery is already
     # confirmed — otherwise keep OUR watermark frozen so the window survives
     # a crash of the lock holder.
-    if sent_key and not redis_client.set(f"{sent_key}:inflight", 1, nx=True, ex=300):
+    if not redis_client.set(f"{sent_key}:inflight", 1, nx=True, ex=300):
         return bool(redis_client.get(sent_key))
+    if redis_client.get(sent_key):
+        return True
 
     try:
         delivered = send_telegram_message(
@@ -731,20 +724,26 @@ async def process_reminder_proposal(session, proposal: Dict[str, Any], semaphore
     if not delivered:
         return False
     print(f"Reminder alert sent for {proposal_id} ({label})")
-    if sent_key:
-        redis_client.set(sent_key, 1, ex=ONCHAIN_SENT_TTL)
+    redis_client.set(sent_key, 1, ex=ONCHAIN_SENT_TTL)
     return True
 
-async def process_new_proposal_alert(proposal: Dict[str, Any], redis_client=None) -> bool:
+async def process_new_proposal_alert(proposal: Dict[str, Any], redis_client) -> bool:
     """
     Sends an alert for a newly created proposal.
     No vote check is needed here.
-    If redis_client is provided, records the proposal ID on successful
+    Records the proposal ID on successful
     delivery so the alert is not repeated; an undelivered alert stays out of
     Redis and is retried by the catch-all (Snapshot) or the next on-chain
     poll (Convex platforms).
     """
     proposal_id = proposal["id"]
+    announced = "delegation_reminder_alerted_proposals"
+    if redis_client.sismember(announced, proposal_id):
+        return True
+    if not redis_client.set(f"{announced}:{proposal_id}:inflight", 1, nx=True, ex=300):
+        return bool(redis_client.sismember(announced, proposal_id))
+    if redis_client.sismember(announced, proposal_id):
+        return True
     proposal_title = proposal['title']
     proposal_end = proposal['end']
     space_id = proposal["space"]["id"]
@@ -785,8 +784,7 @@ async def process_new_proposal_alert(proposal: Dict[str, Any], redis_client=None
     if not delivered:
         return False
     print(f"New Proposal Alert sent for {proposal_id}")
-    if redis_client:
-        redis_client.sadd("delegation_reminder_alerted_proposals", proposal_id)
+    redis_client.sadd(announced, proposal_id)
     return True
 
 async def job():
@@ -805,12 +803,11 @@ async def job():
         print(f"⏱️  Last run found: {format_utc_timestamp(last_run)}")
     else:
         # Fallback: if first run, look back 15 minutes by default
-        last_run = now - (15 * 60)
+        redis_client.setnx(redis_key, now - (15 * 60))
+        last_run = int(redis_client.get(redis_key))
         print(f"⚠️ No last run found. Defaulting to: {format_utc_timestamp(last_run)}")
 
-    # The on-chain flow keeps its OWN watermark: freezing the shared one on
-    # an RPC/delivery failure would replay every Snapshot reminder already
-    # sent (that path has no delivery dedup), and vice versa.
+    # Keep independent retry windows for Snapshot and on-chain reminders.
     onchain_last_run_str = redis_client.get(onchain_redis_key)
     if onchain_last_run_str:
         onchain_last_run = int(onchain_last_run_str)
@@ -864,7 +861,7 @@ async def job():
 
                 for space in spaces:
                     reminder_tasks.append(
-                        handle_reminder_flow(session, space, start_window, end_window, config, semaphore)
+                        handle_reminder_flow(session, space, start_window, end_window, config, semaphore, redis_client)
                     )
 
             # --- 4bis. Convex on-chain platforms (cvx.eth counterpart) ---
@@ -880,6 +877,7 @@ async def job():
                 *new_proposal_tasks, *reminder_tasks, convex_flow
             )
             convex_ok = results[-1]
+            snapshot_ok = all(results[len(new_proposal_tasks):-1])
 
             # --- 5b. Catch-all AFTER new proposals are recorded in Redis ---
             catchall_tasks = []
@@ -893,7 +891,10 @@ async def job():
 
         # --- 6. Update Redis (Success Only) ---
         # Only update if everything went well to avoid missing events in case of a crash
-        _advance_watermark(redis_client, redis_key, now)
+        if snapshot_ok:
+            _advance_watermark(redis_client, redis_key, now)
+        else:
+            logging.error("Keeping previous Snapshot timestamp for reminder retry")
         if convex_ok:
             _advance_watermark(redis_client, onchain_redis_key, now)
             print(f"✅ Job finished successfully. Updated Redis to: {now}")
@@ -1015,20 +1016,20 @@ async def handle_convex_onchain_flow(session, redis_client, last_run, now, semap
     results = await asyncio.gather(*tasks)
     return fetch_ok and all(results)
 
-async def handle_reminder_flow(session, space, start_window, end_window, config, semaphore):
+async def handle_reminder_flow(session, space, start_window, end_window, config, semaphore, redis_client):
     """Manages the full flow for a reminder: Fetch -> Filter -> Check Vote -> Alert"""
     try:
         # 1. Fetch proposals ending in the specific window
         proposals = await fetch_ending_proposals(session, space, start_window, end_window)
         
-        if proposals:
-            # 2. Check votes and alert
-            await asyncio.gather(*[
-                process_reminder_proposal(session, p, semaphore, config) 
-                for p in proposals
-            ])
+        results = await asyncio.gather(*[
+            process_reminder_proposal(session, p, semaphore, config, redis_client)
+            for p in proposals
+        ])
+        return all(results)
     except Exception as e:
         logging.error(f"Error in reminder flow for {space}: {e}")
+        return False
 
 def main():
     try:

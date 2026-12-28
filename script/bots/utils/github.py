@@ -2,7 +2,6 @@ import logging
 import os
 import re
 import time
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from requests.exceptions import HTTPError
 
@@ -16,13 +15,8 @@ TOKEN = os.environ.get("GITHUB_TOKEN", "")
 OWNER = "stake-dao"
 REPO = "tg-bots"
 
-# Checkpoint marker read back from a previous run's logs: the block the next
-# run must start from for that chain. The reader keeps the first match per
-# chain, so a run must log it exactly once per chain.
+# The next block to scan, imported once per chain during migration to Redis.
 CHECKPOINT_PATTERN = r"Chain (\d+) / last block (\d+)"
-# Sentinel logged by runs that emit a chain's marker only once that chain was
-# fully processed (or re-emit the previous checkpoint when it failed).
-DEFERRED_MODE_MARKER = "Checkpoint mode: deferred"
 
 # Safety margin subtracted from `latest` block when computing the run's toBlock.
 # Reason: stake_rpc / public RPCs are load-balanced — `eth_getBlockByNumber("latest")`
@@ -49,12 +43,8 @@ class GithubLogService:
 
     def __init__(self):
         self.chain_logged = {}
-        # Checkpoint recovered for each chain, kept before the head fetch so a
-        # chain whose window could not be computed can still retain it.
-        self.chain_checkpoint = {}
         # Chains whose marker was already logged this run.
         self.chain_committed = set()
-        self.deferred_announced = False
 
     def parse_logs(self, logs_dir, pattern=CHECKPOINT_PATTERN):
         extracted_data = []
@@ -77,101 +67,18 @@ class GithubLogService:
 
         return extracted_data
 
-    def logs_contain(self, logs_dir, text) -> bool:
-        for root, _, files in os.walk(logs_dir):
-            for file in files:
-                if file.endswith(".txt"):
-                    with open(os.path.join(root, file), "r") as f:
-                        if text in f.read():
-                            return True
-        return False
-
-    def extract_run_markers(self, owner, repo, run_id, token) -> Tuple[List[Dict], bool]:
-        """Download one run's logs; return its markers and whether it ran deferred."""
+    def extract_chain_id_last_block(self, owner, repo, run_id, token):
+        """Import legacy markers once, including runs with empty log archives."""
         download_logs(owner, repo, run_id, token)
         extract_logs("logs.zip", OUTPUT_DIR)
-        if not self.parse_logs(OUTPUT_DIR):
+        checkpoints = self.parse_logs(OUTPUT_DIR)
+        if not checkpoints:
             logging.info(f"Run {run_id} log archive has no markers, reading its job logs")
             download_job_logs(owner, repo, run_id, token, OUTPUT_DIR)
-        return (
-            self.parse_logs(OUTPUT_DIR),
-            self.logs_contain(OUTPUT_DIR, DEFERRED_MODE_MARKER),
-        )
-
-    def extract_chain_id_last_block(self, owner, repo, run_id, token, pattern):
-        try:
-            checkpoints, _ = self.extract_run_markers(owner, repo, run_id, token)
-            if not checkpoints:
-                raise RuntimeError("Checkpoint logs contain no block markers")
-            return checkpoints
-        except Exception as e:
-            raise RuntimeError("Unable to recover checkpoint logs") from e
-
-    def load_checkpoints(
-        self,
-        runs: Iterable[Dict],
-        fetch_markers: Callable[[Dict], Tuple[List[Dict], bool]],
-        expected_chain_ids: Iterable[int],
-        reset_chain_ids: Iterable[int] = (),
-        overrides: Optional[Dict[int, int]] = None,
-    ) -> List[Dict]:
-        """Checkpoint markers of the newest executed run (deferred mode).
-
-        Only the newest run is read. When it succeeded, its markers are the
-        checkpoints. When it failed, was cancelled or ended any other way, its
-        markers are ignored and every chain restarts from the current head,
-        skipping the blocks produced since. Chains in ``reset_chain_ids``, and
-        chains the newest run does not mention, also restart from the current
-        head; ``overrides`` pin a chain to an explicit block.
-        """
-        found: Dict[int, int] = {}
-        expected = set(expected_chain_ids)
-        reset_chain_ids = set(reset_chain_ids)
-        overrides = overrides or {}
-        last_run = None
-        if not (expected and expected <= reset_chain_ids | set(overrides)):
-            # Every chain given explicitly: the history is not needed, which
-            # also rescues a recovery wedged on unreadable logs.
-            last_run = next(iter(runs), None)
-        if last_run is not None and last_run.get("conclusion") != "success":
-            logging.info(
-                f"Last run {last_run.get('id')} ({last_run.get('conclusion')}) did not succeed: "
-                "every chain restarts from the current head"
-            )
-        elif last_run is not None:
-            try:
-                markers, _ = fetch_markers(last_run)
-            except Exception as e:
-                raise RuntimeError(
-                    f"Unable to recover checkpoint logs of run {last_run.get('id')}"
-                ) from e
-            if not markers:
-                raise RuntimeError(
-                    f"Checkpoint logs of successful run {last_run.get('id')} contain no block markers"
-                )
-            for marker in markers:
-                found.setdefault(marker["chain_id"], marker["last_block"])
-            logging.info(
-                f"Checkpoint run {last_run.get('id')} (success) "
-                f"covers chains {sorted(found)}"
-            )
-
-        for chain_id in reset_chain_ids:
-            if found.pop(chain_id, None) is not None:
-                logging.info(f"Chain {chain_id}: checkpoint discarded on request, restarting from head")
-        for chain_id, block in overrides.items():
-            logging.info(f"Chain {chain_id}: checkpoint pinned to {block} (recovered {found.get(chain_id)})")
-            found[chain_id] = block
-        missing = expected - set(found) - set(reset_chain_ids)
-        if missing:
-            logging.warning(
-                f"No checkpoint found for chains {sorted(missing)}: they restart from the current head"
-            )
-        return [
-            {"chain_id": chain_id, "last_block": last_block}
-            for chain_id, last_block in found.items()
-        ]
-
+            checkpoints = self.parse_logs(OUTPUT_DIR)
+        if not checkpoints:
+            raise RuntimeError("Checkpoint logs contain no block markers")
+        return checkpoints
 
     def _fetch_latest_block_with_retry(self, web3, chain_id, max_attempts=5, base_delay=0.5):
         last_exc = None
@@ -199,24 +106,8 @@ class GithubLogService:
         # Log the chain id & block for the next run
         logging.info(f"Chain {chain_id} / last block {block}")
 
-    def _announce_deferred_mode(self):
-        if not self.deferred_announced:
-            self.deferred_announced = True
-            logging.info(DEFERRED_MODE_MARKER)
-
-    def get_last_block_and_log(
-        self, chain_ids_last_blocks, chain_id, web3, defer_marker=False, max_blocks=None
-    ):
-        """Return the ``(from_block, to_block)`` window to scan for a chain.
-
-        By default the marker for the next run is logged right away. With
-        ``defer_marker`` the caller must end with :meth:`commit_checkpoint` or
-        :meth:`retain_checkpoint`; a chain without checkpoint still logs its
-        bootstrap marker immediately since there is nothing to process.
-        ``max_blocks`` caps the window so a backlog is caught up over several
-        runs instead of one request burst.
-        """
-        # Get the last block fetched
+    def get_last_block_and_log(self, chain_ids_last_blocks, chain_id, web3, max_blocks=None):
+        """Compute a bounded window. Log its next block only after a successful commit."""
         min_block = 0
         for chain_id_last_block in chain_ids_last_blocks:
             if chain_id_last_block["chain_id"] == chain_id:
@@ -224,22 +115,18 @@ class GithubLogService:
                 break
 
         if chain_id not in self.chain_logged:
-            self.chain_checkpoint[chain_id] = min_block
-            if defer_marker:
-                self._announce_deferred_mode()
-
             current_block = self._fetch_latest_block_with_retry(web3, chain_id)
 
             margin = RPC_BLOCK_SAFETY_MARGIN.get(
                 chain_id, DEFAULT_RPC_BLOCK_SAFETY_MARGIN
             )
             head = current_block - margin
-            if defer_marker and min_block and min_block - head > MAX_HEAD_LAG_BLOCKS:
+            if min_block and min_block - head > MAX_HEAD_LAG_BLOCKS:
                 raise RuntimeError(
                     f"Chain {chain_id}: checkpoint {min_block} is {min_block - head} blocks "
                     f"ahead of the head {head}"
                 )
-            if defer_marker and min_block and head < min_block:
+            if min_block and head < min_block:
                 # The serving node lags behind the previous run's: scan nothing
                 # and keep the checkpoint instead of stepping past unseen blocks.
                 logging.info(f"Chain {chain_id}: head {head} behind checkpoint {min_block}, nothing to scan")
@@ -258,19 +145,8 @@ class GithubLogService:
 
             self.chain_logged[chain_id] = [min_block, current_block]
 
-            if not defer_marker or min_block == 0:
-                self._log_marker(chain_id, current_block + 1)
-
         return self.chain_logged[chain_id][0], self.chain_logged[chain_id][1]
 
     def commit_checkpoint(self, chain_id):
         """Log the marker advancing a deferred chain past its scanned window."""
         self._log_marker(chain_id, self.chain_logged[chain_id][1] + 1)
-
-    def retain_checkpoint(self, chain_id):
-        """Re-log the previous checkpoint of a deferred chain whose run failed."""
-        block = self.chain_checkpoint.get(chain_id)
-        if not block:
-            logging.info(f"Chain {chain_id}: no checkpoint recovered, nothing to retain")
-            return
-        self._log_marker(chain_id, block)

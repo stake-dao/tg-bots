@@ -1,11 +1,11 @@
 from shared.services.etherscan_service import get_logs_by_address_and_topics
 from shared.services.web3_service import get_web3_service
 from shared.address import format_eth_address
-from shared.bot_runner import get_block_range, run_bot, setup_bot
-from shared.communication.telegram import send_telegram_message
+from shared.alert_state import AlertState, log_id, log_number
+from shared.bot_runner import run_bot, setup_bot
 from shared.constants import ContractRegistry, GlobalConstants
 from shared.utils.formatters import format_amount
-from shared.utils.globals import decode_hex_data, replace_double_quotes_with_single
+from shared.utils.globals import decode_hex_data
 from shared.utils.safe import format_user_info, is_safe_multisig
 from bots.utils.telegram_format import format_activity_header
 from web3 import Web3
@@ -74,7 +74,7 @@ def fetch_borrows(lastBlock, currentBlock, web3):
         message += format_user_info(user, executor, is_safe, "https://arbiscan.io")
         message += f"Links : <a href='{LLAMALEND_MARKET_URL}'>Llamalend market</a> | <a href='https://arbiscan.io/tx/{txHash}'>etherscan.io</a>"
 
-        borrows.append({"message": message, "blockNumber": log["blockNumber"]})
+        borrows.append({"message": message, "log": log})
     return borrows
 
 
@@ -108,9 +108,7 @@ def fetch_remove_collaterals(lastBlock, currentBlock, web3):
         message += format_user_info(user, executor, is_safe, "https://arbiscan.io")
         message += f"Links : <a href='{LLAMALEND_MARKET_URL}'>Llamalend market</a> | <a href='https://arbiscan.io/tx/{txHash}'>etherscan.io</a>"
 
-        remove_collaterals.append(
-            {"message": message, "blockNumber": log["blockNumber"]}
-        )
+        remove_collaterals.append({"message": message, "log": log})
     return remove_collaterals
 
 
@@ -147,7 +145,7 @@ def fetch_repays(lastBlock, currentBlock, web3):
         message += format_user_info(user, executor, is_safe, "https://arbiscan.io")
         message += f"Links : <a href='{LLAMALEND_MARKET_URL}'>Llamalend market</a> | <a href='https://arbiscan.io/tx/{txHash}'>etherscan.io</a>"
 
-        repays.append({"message": message, "blockNumber": log["blockNumber"]})
+        repays.append({"message": message, "log": log})
     return repays
 
 
@@ -204,18 +202,17 @@ def fetch_liquidations(lastBlock, currentBlock, web3):
         message += liquidator_line
         message += f"Links : <a href='{LLAMALEND_MARKET_URL}'>Llamalend market</a> | <a href='https://arbiscan.io/tx/{txHash}'>etherscan.io</a>"
 
-        repays.append({"message": message, "blockNumber": log["blockNumber"]})
+        repays.append({"message": message, "log": log})
     return repays
 
 
 def job():
-    web3 = get_web3_service(42161)
-    from_block, current_block = get_block_range(WORKFLOW_NAME, 42161, web3.get_w3(42161))
-
-    if from_block == 0:
+    w3 = get_web3_service(42161).get_w3(42161)
+    state = AlertState(WORKFLOW_NAME, GlobalConstants.BOT_API_KEY, GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID)
+    from_block, current_block = state.begin(42161, w3, max_blocks=30_000)
+    if from_block > current_block:
         return
 
-    w3 = web3.get_w3(42161)
     borrows = fetch_borrows(from_block, current_block, w3)
     remove_collateral = fetch_remove_collaterals(from_block, current_block, w3)
     repays = fetch_repays(from_block, current_block, w3)
@@ -224,17 +221,11 @@ def job():
     allEvents = borrows + remove_collateral + repays + liquidations
 
     # Sort by block number
-    allEvents.sort(key=lambda x: x["blockNumber"])
+    allEvents.sort(key=lambda x: (log_number(x["log"]["blockNumber"]), log_number(x["log"]["logIndex"])))
 
     for event in allEvents:
-        send_telegram_message(
-            GlobalConstants.BOT_API_KEY,
-            GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID,
-            replace_double_quotes_with_single(event["message"]),
-            parse_mode="HTML",
-        )
-
-    from_block = current_block + 1
+        state.send([log_id(event["log"])], event["message"])
+    state.commit()
 
 
 def main():

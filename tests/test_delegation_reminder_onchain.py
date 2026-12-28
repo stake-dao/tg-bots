@@ -280,7 +280,9 @@ def test_safe_app_link_targets_the_onchain_delegate():
 def test_new_proposal_alert_links_into_the_safe(monkeypatch):
     send = MagicMock(return_value=True)
     monkeypatch.setattr(dr, "send_telegram_message", send)
-    assert asyncio.run(dr.process_new_proposal_alert(ONCHAIN_PROPOSAL)) is True
+    client = MagicMock()
+    client.sismember.return_value = False
+    assert asyncio.run(dr.process_new_proposal_alert(ONCHAIN_PROPOSAL, client)) is True
     message = send.call_args.args[2]
     assert f"href='{SAFE_HREF_TO_PROPOSAL_3}'" in message
     # The bare Convex page never appears on its own: it only survives
