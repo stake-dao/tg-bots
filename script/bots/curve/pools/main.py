@@ -1323,18 +1323,24 @@ def job():
     state = AlertState(WORKFLOW_NAME, GlobalConstants.BOT_API_KEY, GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID)
     failures = {}
     web3_service = get_web3_service()
+    defer_scan = False
     for index, chainId in enumerate(CHAIN_SCAN_ORDER):
-        if index and time.monotonic() - started > RUN_BUDGET_SECONDS:
-            logging.warning("Run budget spent, leaving remaining chains in Redis for the next run")
-            break
+        if index and not defer_scan and time.monotonic() - started > RUN_BUDGET_SECONDS:
+            logging.warning("Run budget spent, deferring remaining scans until the next run")
+            defer_scan = True
         try:
+            # A successful run replaces the legacy log source, even for unscanned chains.
+            reset = chainId in reset_chain_ids
+            override = checkpoint_overrides.get(chainId)
+            if defer_scan and not reset and override is None and state.redis.hexists(state.key_for(chainId), "next"):
+                continue
             web3_service.add_chain(chainId)
             web3 = web3_service.get_w3(chainId)
             from_block, current_block = state.begin(
                 chainId, web3, MAX_BLOCKS_PER_RUN.get(chainId, DEFAULT_MAX_BLOCKS_PER_RUN),
-                reset=chainId in reset_chain_ids, override=checkpoint_overrides.get(chainId),
+                reset=reset, override=override,
             )
-            if from_block > current_block:
+            if defer_scan or from_block > current_block:
                 continue
             process_chain(web3, chainId, from_block, current_block, lockersApi, state)
             state.commit()

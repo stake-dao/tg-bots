@@ -58,11 +58,14 @@ class AlertState:
         self.blocks = GithubLogService()
         self.legacy = None
 
+    def key_for(self, chain_id):
+        prefix = "tg-bot" if is_production() else "tg-bot:dev"
+        return f"{prefix}:{self.workflow}:{chain_id}"
+
     def begin(self, chain_id, web3, max_blocks, *, reset=False, override=None):
         """Open one chain's window. Never fall back to logs on a Redis error."""
         self.chain_id = chain_id
-        prefix = "tg-bot" if is_production() else "tg-bot:dev"
-        self.key = f"{prefix}:{self.workflow}:{chain_id}"
+        self.key = self.key_for(chain_id)
         state = self.redis.hgetall(self.key)
         manual = reset or override is not None
         migrate = not state and not manual

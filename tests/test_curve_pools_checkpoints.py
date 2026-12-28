@@ -229,6 +229,23 @@ def test_spent_budget_keeps_remaining_checkpoints(curve_pools, real_checkpoints,
     assert "Run budget" in caplog.text
 
 
+def test_manual_recovery_replaces_only_selected_windows_even_when_deferred(curve_pools, real_checkpoints, alert_redis, monkeypatch):
+    monkeypatch.setattr(curve_pools, "RUN_BUDGET_SECONDS", -1)
+    monkeypatch.setattr(curve_pools, "load_lockers", lambda: [])
+    monkeypatch.setattr(curve_pools, "get_web3_service", FakeService)
+    monkeypatch.setattr(curve_pools, "process_chain", lambda *_: None)
+    monkeypatch.setenv("BOT_RESET_CHAIN_IDS", "42161")
+    monkeypatch.setenv("BOT_CHECKPOINT_OVERRIDES", "56=885")
+    for chain in (42161, 10, 56):
+        alert_redis.hset(f"tg-bot:curve-pools:{chain}", mapping={"end": 1400, "tx:9": 1})
+
+    curve_pools.job()
+
+    assert alert_redis.hgetall("tg-bot:curve-pools:42161") == {"next": 1701}
+    assert alert_redis.hgetall("tg-bot:curve-pools:56") == {"next": 885}
+    assert alert_redis.hgetall("tg-bot:curve-pools:10") == {"next": 1000, "end": 1400, "tx:9": 1}
+
+
 def test_bsc_retry_only_sends_to_the_missing_channel(curve_pools, real_checkpoints, monkeypatch):
     from unittest.mock import MagicMock
     from shared import alert_state

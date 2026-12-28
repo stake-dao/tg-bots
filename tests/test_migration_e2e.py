@@ -7,6 +7,7 @@ import zipfile
 import pytest
 import requests
 
+from bots.curve.pools import main as curve
 from bots.vlcvx_delegation import main as bot
 from shared.constants import GlobalConstants
 from shared.utils.globals import pad_address
@@ -98,6 +99,27 @@ def test_main_recovers_existing_logs_delivers_and_restarts(isolated_bot, alert_r
     bot.main()
     assert len(state["payloads"]) == 1
     assert "Chain 1 / last block 1009" in caplog.text
+
+
+def test_curve_first_run_saves_unscanned_chains_before_losing_legacy_markers(isolated_bot, alert_redis, monkeypatch):
+    state, w3 = isolated_bot
+    starts = {42161: 600, 8453: 710, 10: 720, 252: 730, 324: 740, 56: 750}
+    state["extra_checkpoint"] = "".join(f"\nChain {c} / last block {b}" for c, b in starts.items())
+    service = MagicMock()
+    service.get_w3.return_value = w3
+    monkeypatch.setattr(curve, "get_web3_service", lambda: service)
+    monkeypatch.setattr(curve, "load_lockers", lambda: [])
+    scanned = {}
+    monkeypatch.setattr(curve, "process_chain", lambda w, c, start, *_: scanned.update({c: start}))
+    monkeypatch.setattr(curve, "RUN_BUDGET_SECONDS", -1)
+    curve.job()
+    assert scanned == {1: 900}
+
+    state["lookup_status"] = 503
+    monkeypatch.setattr(curve, "RUN_BUDGET_SECONDS", 900)
+    scanned.clear()
+    curve.job()
+    assert scanned == starts
 
 
 @pytest.mark.parametrize("failure", ["credentials", "github", "checkpoint", "rpc"])
