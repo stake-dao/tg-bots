@@ -8,8 +8,8 @@ from shared.services.morpho_api import (
     get_morpho_api_service,
 )
 from shared.bot_runner import run_bot, setup_bot
-from shared.communication.telegram import send_telegram_message
-from shared.constants import ContractRegistry, GlobalConstants
+from shared.alert_state import send_daily
+from shared.constants import ContractRegistry
 from shared.strings import abbreviate_number
 
 setup_bot()
@@ -105,12 +105,7 @@ def job():
     message = format_message(rows)
     logging.info(f"Sending message ({len(message)} chars):\n{message}")
 
-    send_telegram_message(
-        GlobalConstants.BOT_API_KEY,
-        GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID,
-        message,
-        parse_mode="HTML",
-    )
+    send_daily("morpho", message)
 
 
 def main():

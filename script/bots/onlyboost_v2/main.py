@@ -5,6 +5,7 @@ import time
 from typing import Dict, List
 
 import requests
+from redis.exceptions import RedisError
 from bots.utils.github import GithubLogService
 from dotenv import load_dotenv
 from shared.services.data_hub_service import fetch_adapted_vaults
@@ -141,23 +142,9 @@ def load_checkpoints_from_redis() -> List[Dict]:
     ]
 
 
-def save_checkpoint_to_redis(
-    chain_id: int, next_from_block: int, fail_loud: bool = False
-):
-    try:
-        with get_redis_client() as redis_client:
-            redis_client.hset(
-                REDIS_CHECKPOINT_KEY, str(chain_id), str(next_from_block)
-            )
-    except Exception as e:
-        # fail_loud is for bootstrap: with no prior checkpoint, a lost write
-        # silently skips every block until the next bootstrap. Otherwise fail
-        # soft: next run re-scans the same range, dedup set absorbs it.
-        if fail_loud:
-            raise
-        logging.warning(
-            f"Chain {chain_id}: failed to save redis checkpoint: {e}"
-        )
+def save_checkpoint_to_redis(chain_id: int, next_from_block: int):
+    with get_redis_client() as redis_client:
+        redis_client.hset(REDIS_CHECKPOINT_KEY, str(chain_id), str(next_from_block))
 
 
 def get_event_id(event: Dict) -> str:
@@ -169,22 +156,14 @@ def get_event_id(event: Dict) -> str:
 
 
 def is_event_seen(event_id: str) -> bool:
-    try:
-        with get_redis_client() as redis_client:
-            return bool(redis_client.sismember(REDIS_SEEN_KEY, event_id))
-    except Exception as e:
-        # Fail soft: a duplicate alert beats a missed one
-        logging.warning(f"Redis seen-check failed for {event_id}: {e}")
-        return False
+    with get_redis_client() as redis_client:
+        return bool(redis_client.sismember(REDIS_SEEN_KEY, event_id))
 
 
 def mark_event_seen(event_id: str):
-    try:
-        with get_redis_client() as redis_client:
-            redis_client.sadd(REDIS_SEEN_KEY, event_id)
-            redis_client.expire(REDIS_SEEN_KEY, REDIS_SEEN_TTL)
-    except Exception as e:
-        logging.warning(f"Redis seen-mark failed for {event_id}: {e}")
+    with get_redis_client() as redis_client:
+        redis_client.sadd(REDIS_SEEN_KEY, event_id)
+        redis_client.expire(REDIS_SEEN_KEY, REDIS_SEEN_TTL)
 
 
 class OnlyBoostV2Bot:
@@ -1407,6 +1386,8 @@ class OnlyBoostV2Bot:
             self.last_telegram_send = time.time()
             return True
 
+        except RedisError:
+            raise
         except Exception as e:
             logging.error(f"Error processing vault event: {e}")
             return False
@@ -1463,6 +1444,8 @@ class OnlyBoostV2Bot:
         for chain_id, chain_vaults in vaults_by_chain.items():
             try:
                 self._process_chain(chain_id, chain_vaults)
+            except RedisError:
+                raise
             except Exception as e:
                 logging.error(
                     f"Chain {chain_id}: failed, skipping. Error: {e}"
@@ -1486,6 +1469,9 @@ class OnlyBoostV2Bot:
         try:
             self._process_chain_with_web3(chain_id, chain_vaults, public_web3)
             return
+        except RedisError:
+            # Retrying a receipt write failure on a second RPC would send twice.
+            raise
         except Exception as e:
             alt_web3 = self.get_alternate_web3(chain_id)
             same_endpoint = (
@@ -1516,14 +1502,14 @@ class OnlyBoostV2Bot:
             )
         )
 
+        if from_block > current_block:
+            return
         if from_block == 0:
             logging.info(
                 f"Chain {chain_id}: no checkpoint found, bootstrapping at block {current_block + 1}"
             )
             if PROD and not DRY_RUN:
-                save_checkpoint_to_redis(
-                    chain_id, current_block + 1, fail_loud=True
-                )
+                save_checkpoint_to_redis(chain_id, current_block + 1)
             return
 
         # Cap backfill window to avoid hang when cron lags (arbitrum 784k-block disaster).
@@ -1609,6 +1595,7 @@ class OnlyBoostV2Bot:
         if PROD and not DRY_RUN:
             if chain_complete:
                 save_checkpoint_to_redis(chain_id, current_block + 1)
+                self.github_log_service.commit_checkpoint(chain_id)
             else:
                 # A send or processing failure: keep the old checkpoint so the
                 # next run re-scans the range. Delivered alerts are in the

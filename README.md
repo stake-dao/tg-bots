@@ -8,13 +8,13 @@ Entrypoints are relative to `script/bots/`. All schedules use UTC.
 
 | Workflow | Entrypoint | State | Cron |
 | --- | --- | --- | --- |
-| `asdcrv.yml` | `asdcrv/main.py` | Actions logs | `*/5 * * * *` |
-| `curve-pools.yml` | `curve/pools/main.py` | Actions logs | `*/5 * * * *` |
-| `daily-recap.yml` | `daily/lockers/main.py`, `staking_v2_daily/main.py`, `morpho_daily/main.py` | None | `0 11 * * *` |
+| `asdcrv.yml` | `asdcrv/main.py` | Redis | `*/5 * * * *` |
+| `curve-pools.yml` | `curve/pools/main.py` | Redis | `*/5 * * * *` |
+| `daily-recap.yml` | `daily/lockers/main.py`, `staking_v2_daily/main.py`, `morpho_daily/main.py` | Redis | `0 11 * * *` |
 | `morpho.yml` | `morpho/main.py` | Redis | `*/5 * * * *` |
 | `onlyboost_v2.yml` | `onlyboost_v2/main.py` | Redis | `*/5 * * * *` |
-| `vlcvx-delegation.yml` | `vlcvx_delegation/main.py` | Actions logs | `*/5 * * * *` |
-| `vlsdt.yml` | `vlsdt/main.py` | Actions logs | `*/5 * * * *` |
+| `vlcvx-delegation.yml` | `vlcvx_delegation/main.py` | Redis | `*/5 * * * *` |
+| `vlsdt.yml` | `vlsdt/main.py` | Redis | `*/5 * * * *` |
 | `votemarket-incentives.yml` | `votemarket_incentives/main.py` | Redis | `*/5 * * * *` |
 | `votemarket-v2.yml` | `votemarket/v2/votemarket.py` | Redis | `*/10 * * * *` |
 
@@ -59,14 +59,15 @@ It reuses this repository's Telegram delivery, Redis client and RPC failover.
 
 There is deliberately no workflow or schedule for this entrypoint here yet.
 `stake-dao/api/.github/workflows/vote_reminder.yml` remains the live caller.
-Do not run this copy alongside it: Snapshot reminders do not have delivery
-deduplication. A separately approved cutover must stop the old caller before
-starting the new one and preserve the existing Redis database 0 and keys:
+Do not run this copy alongside it. The live caller may not consult the new
+Snapshot receipts. A separately approved cutover must stop the old caller before
+starting the new one and preserve Redis database 0 and its existing keys:
 
 - `delegation_reminder_timestamp` (Snapshot watermark)
 - `delegation_reminder_onchain_timestamp` (Convex watermark)
 - `delegation_reminder_alerted_proposals` (announced proposal IDs)
 - `delegation_reminder_onchain_sent:*` (confirmed reminders and `:inflight` leases)
+- `delegation_reminder_snapshot_sent:*` (new, separate receipts per proposal and 24h/2h reminder)
 
 The future caller needs `VOTE_REMINDER_BOT_API_KEY` for the existing
 `@StakedaoVoteReminder` channel, the existing `REDIS_HOST`, `REDIS_PORT` and
@@ -84,7 +85,7 @@ Configure these GitHub Actions secrets:
 | --- | --- |
 | `BOT_API_KEY` | Activity notifications |
 | `BOT_VOTEMARKET_API_KEY` | VoteMarket notifications |
-| `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD` | Morpho, VoteMarket V2, OnlyBoost and incentives state; TLS, database 0 |
+| `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD` | Delivery state for all nine workflows; TLS, database 0 |
 | `ETHERSCAN_API_KEY` | Explorer access |
 | `EXPLORER_KEY` | Optional preferred explorer key; falls back to `ETHERSCAN_API_KEY` |
 | `WEB3_ALCHEMY_API_KEY` | Alchemy RPC access |
@@ -94,27 +95,41 @@ Workflows supply `GITHUB_TOKEN` automatically with `actions: read` and `contents
 
 ## State and execution
 
-Morpho and VoteMarket V2 store the next block per chain in Upstash Redis hashes
-`tg-bot:morpho:<chain>` and `tg-bot:votemarket-v2:<chain>` (development uses
-`tg-bot:dev:`). Only an empty hash triggers an import from Actions. The bot checks
-consecutive run numbers back to the previous successful run and rejects missing,
-conflicting or stale markers. The first scan must fit one window: 300 Ethereum
-blocks for Morpho or 30,000 blocks per chain for VoteMarket. If it cannot, verify
-the last delivered block before manually seeding `next`. Later runs catch up one
-window at a time. Redis errors stop the run without switching back to Actions.
+The six workflows migrating from Actions logs store the next block in Upstash
+Redis at `tg-bot:<workflow>:<chain>` (development uses `tg-bot:dev:`). Only an
+empty hash triggers an import from Actions. The bot checks consecutive run
+numbers back to a successful job and refuses missing, conflicting or stale
+markers. A Redis error never triggers a fallback to logs.
 
-Morpho groups actions by transaction, sharing rates and links for consecutive
-actions on the same position. Both bots record transaction hash and log index
-after Telegram confirms delivery. An interrupted scan skips recorded events.
-After all alerts for a chain succeed, one Redis operation advances `next` and
-clears those receipts. A crash between Telegram accepting a message and Redis
-recording it can still repeat that message.
+| Workflow | Maximum blocks per chain per run |
+| --- | ---: |
+| `morpho`, `vlcvx-delegation`, `vlsdt` | 300 |
+| `asdcrv`, `votemarket-v2` | 30,000 |
+| `curve-pools` | Ethereum 5,000; BSC 10,000; Arbitrum 100,000; others 50,000 |
 
-Log-backed bots recover block checkpoints from previous workflow runs. Most bots log a chain's `Chain <id> / last block <n>` marker before scanning and read it back from the latest successful run. `curve-pools` logs the marker once the chain's notifications went out (its runs carry `Checkpoint mode: deferred`), re-emits the previous checkpoint when that chain fails, caps each chain's window per run and scans BSC last; it reads markers back from the newest executed runs down to the latest successful one, so its failed or cancelled runs are valid checkpoints and one failing chain never makes the others replay. Keep workflow filenames stable and retain checkpoint-bearing Actions logs. Missing logs or checkpoint markers abort recovery.
+The initial import must fit one window. Otherwise verify the last delivered
+block before seeding `next` manually. Later runs catch up one window at a time.
+Keep workflow filenames stable and retain the last successful logs for cutover.
 
-Two `curve-pools.yml` dispatch inputs adjust the recovered checkpoints: `reset_chains` (comma-separated chain ids) restarts those chains from the current head and skips their backlog; `checkpoint_overrides` (`<chain id>=<first block to scan>` pairs, comma-separated) resumes a chain from an exact block.
+After Telegram confirms a message, the bot records the transaction hash and log
+index for each included event. Morpho combines actions within one transaction.
+Curve records BSC deliveries separately for each channel. An interrupted scan
+skips confirmed deliveries. Once a chain succeeds, one Redis operation advances
+`next` and clears that window’s receipts. A crash between Telegram accepting a
+message and Redis recording it can still repeat that message.
 
-OnlyBoost stores checkpoints and event deduplication in `tg-bot:onlyboost-v2:*` Redis keys. Incentives stores seen IDs and gauge caches in `tg-bot:votemarket-incentives:*`; IDs are marked seen after confirmed Telegram delivery.
+For `curve-pools.yml`, `reset_chains` (comma-separated IDs) skips the selected
+chains’ backlog. `checkpoint_overrides` (`<chain id>=<first block to scan>`)
+can deliberately replay older alerts. Both replace the selected checkpoints and
+clear their partial receipts on the first dispatch attempt only. A rerun resumes
+from Redis. Start a new dispatch if the original attempt never reached the chain.
+
+The daily recap stores six independent section receipts by UTC day for 48 hours.
+Same-day reruns skip confirmed sections even when balances or prices change.
+OnlyBoost keeps its existing `tg-bot:onlyboost-v2:*` keys and stops on Redis
+errors. VoteMarket incentives persists each confirmed ID immediately in
+`tg-bot:votemarket-incentives:seen_ids`. A missing history stops the scheduled
+job. Restore the history or verify a start timestamp before bootstrapping.
 
 Each workflow has a 20-minute timeout and a shared concurrency group for scheduled and manual runs. Running jobs finish before the next starts. GitHub scheduling may be delayed, and pending runs may be replaced. Check job logs for chain coverage and delivery errors before replaying a run.
 

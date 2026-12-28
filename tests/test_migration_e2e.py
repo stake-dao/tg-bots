@@ -51,6 +51,8 @@ def isolated_bot(monkeypatch, tmp_path):
             response.json.return_value = {"jobs": [{"conclusion": "skipped"}]}
         elif url.endswith("/previous"):
             response.json.return_value = {"jobs": [{"conclusion": "success"}]}
+        elif url.endswith("/runs/1/jobs"):
+            response.json.return_value = {"jobs": []}
         elif url.endswith("/logs"):
             data = io.BytesIO()
             with zipfile.ZipFile(data, "w") as archive:
@@ -81,12 +83,11 @@ def isolated_bot(monkeypatch, tmp_path):
     return state, w3
 
 
-def test_main_recovers_existing_logs_delivers_and_restarts(isolated_bot, caplog):
+def test_main_recovers_existing_logs_delivers_and_restarts(isolated_bot, alert_redis, caplog):
     state, _ = isolated_bot
     bot.main()
-    output = caplog.text
-    state["checkpoint"] = int(re.search(r"Chain 1 / last block (\d+)", output)[1])
-    assert state["checkpoint"] == 999
+    assert alert_redis.hgetall("tg-bot:vlcvx-delegation:1") == {"next": 999}
+    state["lookup_status"] = 503
     assert len(state["payloads"]) == 1
     payload = state["payloads"][0]
     assert payload["chat_id"] == "@SDLiquidLockerBot"
@@ -100,7 +101,7 @@ def test_main_recovers_existing_logs_delivers_and_restarts(isolated_bot, caplog)
 
 
 @pytest.mark.parametrize("failure", ["credentials", "github", "checkpoint", "rpc"])
-def test_main_aborts_before_delivery_on_unavailable_inputs(isolated_bot, monkeypatch, failure):
+def test_main_aborts_before_delivery_on_unavailable_inputs(isolated_bot, alert_redis, monkeypatch, failure):
     state, w3 = isolated_bot
     if failure == "credentials":
         monkeypatch.delenv("GITHUB_TOKEN")
@@ -113,6 +114,87 @@ def test_main_aborts_before_delivery_on_unavailable_inputs(isolated_bot, monkeyp
     with pytest.raises((KeyError, RuntimeError, ConnectionError)):
         bot.main()
     assert state["payloads"] == []
+
+
+@pytest.mark.parametrize("name", ["asdcrv", "vlsdt"])
+def test_activity_retry_keeps_distinct_logs_from_one_transaction(isolated_bot, alert_redis, monkeypatch, name):
+    from eth_abi import encode
+    from bots.asdcrv import main as lending
+    from bots.vlsdt import main as staking
+    from shared import alert_state
+
+    state, w3 = isolated_bot
+    if name == "asdcrv":
+        module, topic = lending, lending.TOPIC_REMOVE_COLLATERAL
+        state["extra_checkpoint"] = "\nChain 42161 / last block 600"
+        block = 610
+    else:
+        module, topic = staking, staking.TOPIC_WITHDRAWN
+        monkeypatch.setattr(staking, "get_single_token_price", lambda *args: 1)
+        block = 910
+    user = pad_address("0x" + "ab" * 20)
+    logs = [{"transactionHash": "0xabcd", "blockNumber": hex(block), "logIndex": index,
+             "topics": [topic, user, user], "data": "0x" + encode(["uint256"], [amount * 10**18]).hex()}
+            for index, amount in [("0x", 13), ("0x0", 13), ("0x1", 29)]]
+    service = MagicMock()
+    service.get_w3.return_value = w3
+    monkeypatch.setattr(module, "get_web3_service", lambda chain: service)
+    monkeypatch.setattr(module, "is_safe_multisig", lambda *args: False)
+    monkeypatch.setattr(module, "get_logs_by_address_and_topics",
+                        lambda address, start, end, topics, *args: logs if topics["0"] == topic and start <= block <= end else [])
+    send = MagicMock(side_effect=[True, False, True])
+    monkeypatch.setattr(alert_state, "send_telegram_message", send)
+    with pytest.raises(RuntimeError, match="Telegram"):
+        module.job()
+    state["lookup_status"] = 503
+    module.job()
+    module.job()
+    first, second, retry = [call.args[2] for call in send.call_args_list]
+    assert "13" in first and "29" in second and second == retry
+
+
+def test_daily_recap_retries_only_missing_sections_and_resets_at_midnight(alert_redis, monkeypatch):
+    from datetime import date
+    from shared import alert_state
+
+    clock = MagicMock()
+    clock.now.return_value.date.return_value = date(2026, 12, 28)
+    monkeypatch.setattr(alert_state, "datetime", clock)
+    sent = {}
+    alert_redis.__enter__.return_value = alert_redis
+    alert_redis.get.side_effect = sent.get
+    alert_redis.set.side_effect = lambda key, value, ex: sent.update({key: value})
+    send = MagicMock(side_effect=[True, False, True, True])
+    monkeypatch.setattr(alert_state, "send_telegram_message", send)
+    alert_state.send_daily("lockers", "13 SDT")
+    with pytest.raises(RuntimeError, match="Telegram"):
+        alert_state.send_daily("morpho", "TVL")
+    alert_state.send_daily("lockers", "14 SDT")
+    alert_state.send_daily("morpho", "TVL")
+    clock.now.return_value.date.return_value = date(2026, 12, 29)
+    alert_state.send_daily("lockers", "14 SDT")
+    assert [call.args[2] for call in send.call_args_list] == ["13 SDT", "TVL", "TVL", "14 SDT"]
+
+
+def test_incentives_stop_on_missing_history_or_failed_receipt(monkeypatch):
+    from bots.votemarket_incentives import main as incentives
+
+    client = MagicMock()
+    client.get.return_value = None
+    monkeypatch.setattr(incentives, "get_redis_client", lambda: client)
+    monkeypatch.setattr(incentives, "load_gauge_data", lambda: {})
+    monkeypatch.setattr(incentives, "load_gauge_tvls", lambda: {})
+    monkeypatch.setattr(incentives, "fetch_incentives", lambda: [{"id": 2}, {"id": 3}])
+    send = MagicMock(return_value=True)
+    monkeypatch.setattr(incentives, "send_incentive_notification", send)
+    with pytest.raises(RuntimeError, match="Missing incentive history"):
+        incentives.job()
+    send.assert_not_called()
+    client.get.return_value = "[1]"
+    client.set.side_effect = ConnectionError("Redis unavailable")
+    with pytest.raises(ConnectionError):
+        incentives.job()
+    assert [call.args[0]["id"] for call in send.call_args_list] == [2]
 
 
 @pytest.mark.parametrize("catalog_failure", [None, "http", "json", "malformed", "empty"])
@@ -233,7 +315,7 @@ def test_incentives_partial_delivery_and_restart(monkeypatch, catalog_failure):
 
 
 @pytest.mark.parametrize("handler", ["manageTokenEchange", "manageAddLiquidity", "manageRemoveLiquidity", "manageRemoveLiquidityOneCoin"])
-def test_pool_api_and_compact_fallback_deliver_identical_messages(monkeypatch, handler):
+def test_pool_api_and_compact_fallback_format_identical_messages(monkeypatch, handler):
     import copy
     import json
     from pathlib import Path
@@ -271,25 +353,10 @@ def test_pool_api_and_compact_fallback_deliver_identical_messages(monkeypatch, h
              "args": {"sold_id": 0, "bought_id": 1, "tokens_sold": amounts[0],
                       "tokens_bought": amounts[1], "token_amounts": amounts,
                       "token_id": 0, "coin_amount": amounts[0]}}
-    monkeypatch.setenv("PROD", "True")
-    monkeypatch.setattr(GlobalConstants, "BOT_API_KEY", "fixture-bot")
-    payloads = []
-
-    def post(url, **kwargs):
-        assert url == "https://api.telegram.org/botfixture-bot/sendMessage"
-        payloads.append(kwargs["json"])
-        reply = requests.Response()
-        reply.status_code = 200
-        return reply
-
-    monkeypatch.setattr(requests, "post", post)
-    monkeypatch.setattr("shared.communication.telegram.time.sleep", lambda seconds: None)
-    for data in [api_pools, fallback_pools]:
-        getattr(pools, handler)(w3, pool["address"], event, data, "ethereum", 1)
-    assert len(payloads) == 2
-    assert "/tx/0x" + "ab" * 32 in payloads[0]["text"]
-    assert payloads[0] == payloads[1]
-    assert payloads[0]["chat_id"] == "@SDLiquidLockerBot"
+    messages = [getattr(pools, handler)(w3, pool["address"], event, data, "ethereum", 1)
+                for data in [api_pools, fallback_pools]]
+    assert "/tx/0x" + "ab" * 32 in messages[0]
+    assert messages[0] == messages[1]
 
 
 def test_native_web3_keeps_rpc_fallback_and_poa(monkeypatch):
@@ -321,26 +388,6 @@ def test_native_web3_keeps_rpc_fallback_and_poa(monkeypatch):
     w3.eth.get_block("latest")
     assert calls == urls + [urls[1]]
 
-
-
-@pytest.fixture
-def alert_redis(monkeypatch):
-    from shared import alert_state
-
-    hashes = {}
-    client = MagicMock()
-    client.hgetall.side_effect = lambda key: hashes.get(key, {}).copy()
-    client.hsetnx.side_effect = lambda key, field, value: hashes.setdefault(key, {}).setdefault(field, value)
-    client.hset.side_effect = lambda key, mapping: hashes[key].update(mapping)
-
-    def advance(script, count, key, start, next_block):
-        assert hashes[key]["next"] == start < next_block
-        hashes[key] = {"next": next_block}
-        return 1
-
-    client.eval.side_effect = advance
-    monkeypatch.setattr(alert_state, "get_redis_client", lambda: client)
-    return client
 
 
 def test_morpho_retry_groups_position_and_skips_confirmed_logs(isolated_bot, alert_redis, monkeypatch):
@@ -558,7 +605,7 @@ def test_votemarket_scans_only_active_platforms(isolated_bot, alert_redis, monke
     assert state["payloads"] == []
 
 
-def test_lockers_native_event_scans(isolated_bot, monkeypatch, caplog):
+def test_lockers_native_event_scans(isolated_bot, alert_redis, monkeypatch, caplog):
     from web3 import Web3
     from web3.providers import BaseProvider
     from bots.curve.pools import main as pools
@@ -569,12 +616,13 @@ def test_lockers_native_event_scans(isolated_bot, monkeypatch, caplog):
     class Provider(BaseProvider):
         def make_request(self, method, params):
             rpc_calls.append((method, params))
-            result = {"eth_getBlockByNumber": {"number": "0x3e8"}, "eth_chainId": "0x1", "eth_getLogs": []}[method]
+            result = {"eth_getBlockByNumber": {"number": hex(state["head"])}, "eth_chainId": "0x1", "eth_getLogs": []}[method]
             return {"jsonrpc": "2.0", "id": 1, "result": result}
 
     service = MagicMock()
     service.get_w3.return_value = Web3(Provider())
-    chains = list(GlobalConstants.CHAIN_ID_TO_PUBLIC_RPC)
+    chains = pools.CHAIN_SCAN_ORDER
+    state["head"] = 1500
     state["extra_checkpoint"] = "".join(f"\nChain {chain} / last block 900" for chain in chains if chain != 1)
     monkeypatch.setattr(pools, "get_web3_service", lambda: service)
     monkeypatch.setattr(pools, "load_lockers", lambda: [])
@@ -630,11 +678,12 @@ def test_onlyboost_native_scans_preserve_redis(isolated_bot, monkeypatch, caplog
     if rpc_fails:
         assert records == {"1": "900", "42161": "900", "146": "900"}
     else:
-        assert records == {"1": "999", "42161": "901", "146": "971"}
-        assert len(rpc_calls) == 6
+        assert records == {"1": "999", "42161": "900", "146": "971"}
+        assert len(rpc_calls) == 4
         assert "failed, skipping" not in caplog.text
         onlyboost.main()
-        assert records == {"1": "1000", "42161": "902", "146": "972"}
+        assert records == {"1": "999", "42161": "900", "146": "971"}
+        assert len(rpc_calls) == 4
     assert state["payloads"] == []
 
 
@@ -690,6 +739,7 @@ def test_native_rpc_log_limit_failover(monkeypatch, unavailable):
     (24, None, False),
     (2, None, True),
     (2, "telegram", False),
+    (2, "snapshot", False),
     (24, "rpc", False),
 ])
 def test_vote_reminder_resumes_existing_state_and_retries(
@@ -784,7 +834,7 @@ def test_vote_reminder_resumes_existing_state_and_retries(
             assert payload["chat_id"] == "@StakedaoVoteReminder"
             assert payload["parse_mode"] == "html"
             is_onchain = "Convex Curve (on-chain)" in payload["text"]
-            status = 503 if is_onchain and state["failure"] == "telegram" else 200
+            status = 503 if state["failure"] == ("telegram" if is_onchain else "snapshot") else 200
             state["payloads"].append((payload, status))
             data = {"ok": status == 200}
         else:
@@ -826,10 +876,12 @@ def test_vote_reminder_resumes_existing_state_and_retries(
 
     monkeypatch.setattr(requests.sessions.Session, "send", send)
     reminder.main()
-    assert values[snapshot_key] == str(now)
-    assert values[onchain_key] == str(now - 120 if failure else now)
+    assert values[snapshot_key] == str(now - 60 if failure == "snapshot" else now)
+    assert values[onchain_key] == str(now - 120 if failure in ("telegram", "rpc") else now)
     assert (get(sent_key) is not None) == (failure != "telegram")
 
+    # Replay the original Snapshot window, including any confirmed reminders.
+    values[snapshot_key] = str(now - 60)
     state.update(now=now + 301, failure=None)
     reminder.main()
     assert values[snapshot_key] == values[onchain_key] == str(now + 301)

@@ -13,11 +13,6 @@ class LogsUnavailable(RuntimeError):
     """A run's logs are gone (expired or deleted)."""
 
 
-# Run conclusions proving the bot actually executed: a cron gated off by its
-# BOT_CRON_* variable leaves a run (and its job) with conclusion "skipped".
-EXECUTED_CONCLUSIONS = ("success", "failure", "cancelled", "timed_out")
-
-
 def _headers():
     return {"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}"}
 
@@ -90,40 +85,10 @@ def migration_run(owner, repo, workflow_name):
         if run["run_number"] != expected or run["status"] != "completed":
             break
         if run["conclusion"] == "success":
-            return run
+            jobs = requests.get(run["jobs_url"], headers=_headers(), timeout=30)
+            if jobs.status_code != 200:
+                raise RuntimeError(f"Checkpoint job lookup failed: HTTP {jobs.status_code}")
+            if any(job["conclusion"] == "success" for job in jobs.json()["jobs"]):
+                return run
         expected -= 1
     raise RuntimeError(f"Cannot verify the previous successful {workflow_name} run")
-
-
-def get_last_workflow_run(owner, repo, workflow_name):
-    """Newest successful run whose job really ran: the legacy bots' checkpoint."""
-    headers = _headers()
-    for run in _list_workflow_runs(owner, repo, workflow_name, {"status": "success", "per_page": 100}):
-        if str(run["id"]) == os.environ.get("GITHUB_RUN_ID"):
-            continue
-        jobs = requests.get(run["jobs_url"], headers=headers, timeout=30)
-        if jobs.status_code != 200:
-            raise RuntimeError(f"Checkpoint job lookup failed: HTTP {jobs.status_code}")
-        if any(job["conclusion"] == "success" for job in jobs.json()["jobs"]):
-            return run
-    raise RuntimeError(f"No successful checkpoint run for {workflow_name}")
-
-
-def list_executed_workflow_runs(owner, repo, workflow_name, per_page=100):
-    """Completed runs that executed the bot, newest first, without the current run.
-
-    One query per executed conclusion, so the runs a gated-off cron leaves as
-    "skipped" never dilute the page and the newest successful run is always
-    part of the result.
-    """
-    current_run_id = os.environ.get("GITHUB_RUN_ID")
-    runs = {}
-    for conclusion in EXECUTED_CONCLUSIONS:
-        params = {"status": conclusion, "per_page": per_page}
-        for run in _list_workflow_runs(owner, repo, workflow_name, params):
-            if str(run["id"]) == current_run_id:
-                continue
-            if run.get("conclusion") not in EXECUTED_CONCLUSIONS:
-                continue
-            runs[run["id"]] = run
-    return [runs[run_id] for run_id in sorted(runs, reverse=True)]

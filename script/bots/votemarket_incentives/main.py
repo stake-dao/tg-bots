@@ -33,28 +33,17 @@ HOOK_ADDRESSES = {
 }
 
 
-def load_seen_ids() -> set:
-    """Load seen incentive IDs from Redis.
-
-    Raises on Redis failure instead of returning an empty set: an empty set is
-    only valid when Redis explicitly reports the key as absent. Swallowing a
-    timeout into set() makes the job treat every incentive as new and spam
-    notifications, so the caller must abort instead.
-    """
-    redis_client = get_redis_client()
-    data = redis_client.get(REDIS_KEY_SEEN)
-    if data:
-        return set(json.loads(data))
-    return set()
-
-
-def save_seen_ids(seen_ids: set):
-    """Save seen incentive IDs to Redis"""
-    try:
-        redis_client = get_redis_client()
-        redis_client.set(REDIS_KEY_SEEN, json.dumps(list(seen_ids)))
-    except Exception as e:
-        logging.error(f"Error saving to Redis: {e}")
+def load_seen_ids(*, bootstrap=False) -> set:
+    """A missing or malformed production history must not replay the catalog."""
+    data = get_redis_client().get(REDIS_KEY_SEEN)
+    if data is None:
+        if bootstrap:
+            return set()
+        raise RuntimeError("Missing incentive history; verify the start timestamp before bootstrapping")
+    ids = json.loads(data)
+    if not isinstance(ids, list) or not all(type(item) is int for item in ids):
+        raise ValueError("Invalid incentive history")
+    return set(ids)
 
 
 def fetch_gauge_data() -> dict:
@@ -316,13 +305,8 @@ def job(start_from_timestamp=None):
         start_from_timestamp: Optional unix timestamp to start tracking from.
                             If provided, will notify for all incentives started after this time.
     """
-    try:
-        seen_ids = load_seen_ids()
-    except Exception as e:
-        # Fail closed: if we can't read what we've already notified, do NOT
-        # proceed — an empty set here would re-notify every incentive.
-        logging.error(f"Aborting job: could not load seen IDs from Redis: {e}")
-        return
+    seen_ids = load_seen_ids(bootstrap=start_from_timestamp is not None)
+    redis_client = get_redis_client()
 
     gauge_map = load_gauge_data()
     tvl_map = load_gauge_tvls()
@@ -346,7 +330,7 @@ def job(start_from_timestamp=None):
             continue
 
         # If start_from_timestamp provided, filter by start time
-        if start_from_timestamp:
+        if start_from_timestamp is not None:
             start_time = int(incentive.get("start", 0))
             if start_time < start_from_timestamp:
                 seen_ids.add(incentive_id)
@@ -357,16 +341,17 @@ def job(start_from_timestamp=None):
             if not send_incentive_notification(incentive, gauge_map, tvl_map):
                 logging.error(f"Delivery failed for incentive {incentive_id}")
                 continue
-            new_count += 1
-            time.sleep(1)  # Rate limiting
         except Exception as e:
             logging.error(f"Error sending notification for incentive {incentive_id}: {e}")
             continue
 
         seen_ids.add(incentive_id)
+        redis_client.set(REDIS_KEY_SEEN, json.dumps(list(seen_ids)))
+        new_count += 1
+        time.sleep(1)  # Rate limiting
 
-    # Save to Redis
-    save_seen_ids(seen_ids)
+    if start_from_timestamp is not None:
+        redis_client.set(REDIS_KEY_SEEN, json.dumps(list(seen_ids)))
 
     logging.info(f"Job completed. Sent {new_count} new notifications.")
 

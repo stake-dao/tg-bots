@@ -566,8 +566,7 @@ async def job():
                     web3, chain_id, address, start, end, names, gauges_endpoint
                 )
                 for event_id, message in alerts:
-                    if event_id not in state.sent:
-                        state.send([event_id], message)
+                    state.send([event_id], message)
                 time.sleep(5)
         state.commit()
 

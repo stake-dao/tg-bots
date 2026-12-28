@@ -33,6 +33,9 @@ env:
   GITHUB_TOKEN: ${{ github.token }}
   ROUTEMESH_API_KEY: ${{ secrets.ROUTEMESH_API_KEY }}
   BOT_API_KEY: ${{ secrets.BOT_API_KEY }}
+  REDIS_HOST: ${{ secrets.REDIS_HOST }}
+  REDIS_PORT: ${{ secrets.REDIS_PORT }}
+  REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
   WEB3_ALCHEMY_API_KEY: ${{ secrets.WEB3_ALCHEMY_API_KEY }}
   ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
   EXPLORER_KEY: ${{ secrets.EXPLORER_KEY }}
@@ -71,7 +74,7 @@ jobs:
 
       - name: Check required secrets
         run: |
-          for key in BOT_API_KEY GITHUB_TOKEN; do
+          for key in BOT_API_KEY GITHUB_TOKEN REDIS_HOST REDIS_PORT REDIS_PASSWORD; do
             if [[ -z "${!key}" ]]; then
               echo "::error::Missing $key"
               exit 1
@@ -89,5 +92,6 @@ jobs:
           # delivery errors appear in order in the run log.
           PYTHONUNBUFFERED: "1"
           PROD: "True"
-          BOT_RESET_CHAIN_IDS: ${{ github.event.inputs.reset_chains || '' }}
-          BOT_CHECKPOINT_OVERRIDES: ${{ github.event.inputs.checkpoint_overrides || '' }}
+          # A rerun retries missing deliveries, not the operator's original rewind.
+          BOT_RESET_CHAIN_IDS: ${{ github.run_attempt == '1' && github.event.inputs.reset_chains || '' }}
+          BOT_CHECKPOINT_OVERRIDES: ${{ github.run_attempt == '1' && github.event.inputs.checkpoint_overrides || '' }}

@@ -1,7 +1,7 @@
 from datetime import datetime
 
-from shared.bot_runner import get_block_range, run_bot, setup_bot
-from shared.communication.telegram import send_telegram_message
+from shared.alert_state import AlertState, log_id
+from shared.bot_runner import run_bot, setup_bot
 from shared.constants import ContractRegistry, GlobalConstants
 from shared.services.etherscan_service import get_logs_by_address_and_topics
 from shared.services.price_service import get_single_token_price
@@ -171,9 +171,9 @@ HANDLERS = {
 
 def job():
     web3 = get_web3_service(1)
-    from_block, current_block = get_block_range(WORKFLOW_NAME, 1, web3.get_w3(1))
-
-    if from_block == 0:
+    state = AlertState(WORKFLOW_NAME, GlobalConstants.BOT_API_KEY, GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID)
+    from_block, current_block = state.begin(1, web3.get_w3(1), max_blocks=300)
+    if from_block > current_block:
         return
 
     vlsdt_address = Web3.to_checksum_address(ContractRegistry.VLSDT[1])
@@ -214,6 +214,9 @@ def job():
         )
 
         for log in logs:
+            event_id = log_id(log)
+            if event_id in state.sent:
+                continue
             if topic == TOPIC_STAKED:
                 migration_info = migration_by_tx.get(log["transactionHash"])
                 msg = handler(
@@ -222,11 +225,8 @@ def job():
             else:
                 msg = handler(log, web3, sdt_price)
 
-            send_telegram_message(
-                GlobalConstants.BOT_API_KEY,
-                GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID,
-                msg,
-            )
+            state.send([event_id], msg)
+    state.commit()
 
 
 def main():

@@ -2,7 +2,7 @@ import logging
 
 import requests
 from dotenv import load_dotenv
-from shared.communication.telegram import send_telegram_message
+from shared.alert_state import send_daily
 from shared.constants import ZERO_ADDRESS, ContractRegistry, GlobalConstants
 from shared.protocols.lockers import load_lockers
 from shared.services.etherscan_service import get_logs_by_address_and_topics
@@ -140,7 +140,8 @@ def _send_vlcvx_delegations(web3):
         logging.exception("Error fetching vlCVX delegations")
         return
 
-    _send(
+    send_daily(
+        "vlcvx-delegations",
         "<u>Stake DAO Delegations :</u>\n\n"
         + _format_vlcvx_delegation_line("gauge", gauge_balance, supply)
         + "\n"
@@ -255,14 +256,6 @@ def _format_locker_line(locker):
         boost_formatted = abbreviate_number(boost / 10**18)
         line += f" (included {boost_formatted} ve{symbol} delegated)"
     return line
-
-
-def _send(text):
-    send_telegram_message(
-        GlobalConstants.BOT_API_KEY,
-        GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID,
-        text,
-    )
 
 
 def _topic_to_addr(topic: str) -> str:
@@ -427,11 +420,11 @@ def job():
         )
 
     # Msg 1: active LLs
-    _send("<u>Stake DAO Liquid Lockers :</u>\n\n" + "\n".join(active_lines))
+    send_daily("lockers", "<u>Stake DAO Liquid Lockers :</u>\n\n" + "\n".join(active_lines))
 
     # Msg 2: deprecated soon
     if deprecated_lines:
-        _send("<u>Deprecated Soon :</u>\n\n" + "\n".join(deprecated_lines))
+        send_daily("deprecated", "<u>Deprecated Soon :</u>\n\n" + "\n".join(deprecated_lines))
 
     # Msg 3: vlCVX delegations
     _send_vlcvx_delegations(web3Mainnet)
@@ -503,7 +496,7 @@ def job():
         f"({abbreviate_number(supply_share, True)}% of supply)"
     )
 
-    _send("<u>vlSDT Delegations :</u>\n\n" + "\n".join(vlsdt_lines))
+    send_daily("vlsdt-delegations", "<u>vlSDT Delegations :</u>\n\n" + "\n".join(vlsdt_lines))
 
 
 def main():

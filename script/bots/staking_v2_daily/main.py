@@ -3,8 +3,8 @@ from typing import Dict, List
 
 from dotenv import load_dotenv
 from shared.services.data_hub_service import fetch_adapted_vaults
-from shared.communication.telegram import send_telegram_message
-from shared.constants import GlobalConstants, Protocol
+from shared.alert_state import send_daily
+from shared.constants import Protocol
 from shared.external.explorer import CHAIN_NAMES
 from shared.strings import abbreviate_number
 from shared.utils.vault_adapter import get_apr_from_hub_vault
@@ -192,13 +192,7 @@ def job():
     if curve_vaults:
         curve_stats = calculate_chain_stats(curve_vaults)
         curve_message = format_message(curve_stats, protocol="curve")
-        send_telegram_message(
-            GlobalConstants.BOT_API_KEY,
-            GlobalConstants.TELEGRAM_ACTIVITY_CHANNEL_ID,
-            curve_message,
-            parse_mode="HTML",
-        )
-        logging.info(f"Sent Curve message ({len(curve_message)} chars)")
+        send_daily("curve-strategies", curve_message)
 
 
 def main():
