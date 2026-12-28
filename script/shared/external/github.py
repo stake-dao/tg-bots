@@ -90,5 +90,12 @@ def migration_run(owner, repo, workflow_name):
                 raise RuntimeError(f"Checkpoint job lookup failed: HTTP {jobs.status_code}")
             if any(job["conclusion"] == "success" for job in jobs.json()["jobs"]):
                 return run
+        elif run["conclusion"] != "skipped" and (
+            not run.get("head_sha") or run["head_sha"] != os.environ.get("GITHUB_SHA")
+        ):
+            # Older code may have sent alerts without creating Redis receipts.
+            raise RuntimeError(
+                f"Verify deliveries from {workflow_name} run #{expected} ({run['conclusion']}) before importing"
+            )
         expected -= 1
     raise RuntimeError(f"Cannot verify the previous successful {workflow_name} run")

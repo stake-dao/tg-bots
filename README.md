@@ -99,7 +99,10 @@ The six workflows migrating from Actions logs store the next block in Upstash
 Redis at `tg-bot:<workflow>:<chain>` (development uses `tg-bot:dev:`). Only an
 empty hash triggers an import from Actions. The bot checks consecutive run
 numbers back to a successful job and refuses missing, conflicting or stale
-markers. A Redis error never triggers a fallback to logs.
+markers. If a run on another commit failed or was cancelled since that job,
+the import stops: that run may have sent alerts without recording them. Check
+its deliveries before seeding the affected chains. A Redis error never triggers
+a fallback to logs.
 
 | Workflow | Maximum blocks per chain per run |
 | --- | ---: |

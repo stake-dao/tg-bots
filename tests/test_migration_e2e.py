@@ -55,6 +55,7 @@ def isolated_bot(monkeypatch, tmp_path):
         elif url.endswith("/runs/1/jobs"):
             response.json.return_value = {"jobs": []}
         elif url.endswith("/logs"):
+            response.status_code = state.get("archive_status", 200)
             data = io.BytesIO()
             with zipfile.ZipFile(data, "w") as archive:
                 content = "no checkpoint" if state["checkpoint"] is None else f"Chain 1 / last block {state['checkpoint']}"
@@ -122,13 +123,15 @@ def test_curve_first_run_saves_unscanned_chains_before_losing_legacy_markers(iso
     assert scanned == starts
 
 
-@pytest.mark.parametrize("failure", ["credentials", "github", "checkpoint", "rpc"])
+@pytest.mark.parametrize("failure", ["credentials", "github", "expired", "checkpoint", "rpc"])
 def test_main_aborts_before_delivery_on_unavailable_inputs(isolated_bot, alert_redis, monkeypatch, failure):
     state, w3 = isolated_bot
     if failure == "credentials":
         monkeypatch.delenv("GITHUB_TOKEN")
     elif failure == "github":
         state["lookup_status"] = 503
+    elif failure == "expired":
+        state["archive_status"] = 410
     elif failure == "checkpoint":
         state["checkpoint"] = None
     else:
@@ -336,8 +339,8 @@ def test_incentives_partial_delivery_and_restart(monkeypatch, catalog_failure):
     assert attempts == prices == ["curve", "fxn", "yb", "fxn", "unknown"]
 
 
-@pytest.mark.parametrize("handler", ["manageTokenEchange", "manageAddLiquidity", "manageRemoveLiquidity", "manageRemoveLiquidityOneCoin"])
-def test_pool_api_and_compact_fallback_format_identical_messages(monkeypatch, handler):
+@pytest.mark.parametrize("kind", ["TOKEN_EXCHANGE", "ADD_LIQUIDITY", "REMOVE_LIQUIDITY", "REMOVE_LIQUIDITY_ONE_COIN"])
+def test_pool_api_and_compact_fallback_format_identical_messages(monkeypatch, kind, isolated_bot, alert_redis):
     import copy
     import json
     from pathlib import Path
@@ -365,20 +368,33 @@ def test_pool_api_and_compact_fallback_format_identical_messages(monkeypatch, ha
     monkeypatch.setattr(requests, "get", unavailable)
     fallback_pools = pools.get_pools_from_api()
     assert len(fallback_pools) == 5480
-    w3 = MagicMock()
+    state, w3 = isolated_bot
     w3.eth.get_transaction.return_value = {"from": "0x00000000000000000000000000000000000000A1"}
     w3.eth.call.return_value = b""
     w3.eth.contract.return_value.functions.balanceOf.return_value.call.return_value = 10**18
     w3.eth.contract.return_value.functions.coins.return_value.call.return_value = pool["coins"][0]["address"]
     amounts = [100000 * 10**int(c["decimals"]) for c in pool["coins"]]
-    event = {"blockNumber": 100, "transactionHash": bytes.fromhex("ab" * 32),
+    event = {"type": pools.EVENT_TYPES[kind], "address": pool["address"], "logIndex": 7,
+             "transactionHash": bytes.fromhex("ab" * 32),
              "args": {"sold_id": 0, "bought_id": 1, "tokens_sold": amounts[0],
                       "tokens_bought": amounts[1], "token_amounts": amounts,
                       "token_id": 0, "coin_amount": amounts[0]}}
-    messages = [getattr(pools, handler)(w3, pool["address"], event, data, "ethereum", 1)
-                for data in [api_pools, fallback_pools]]
-    assert "/tx/0x" + "ab" * 32 in messages[0]
-    assert messages[0] == messages[1]
+    service = MagicMock()
+    service.get_w3.return_value = w3
+    monkeypatch.setattr(pools, "get_web3_service", lambda: service)
+    monkeypatch.setattr(pools, "CHAIN_SCAN_ORDER", [1])
+    monkeypatch.setattr(pools, "load_lockers", lambda: [])
+    monkeypatch.setattr(pools, "get_pools_from_api", MagicMock(side_effect=[api_pools, fallback_pools]))
+    monkeypatch.setattr(pools, "collect_chain_events", lambda w, c, start, end: [dict(event, blockNumber=start)])
+    monkeypatch.setattr("shared.communication.telegram.time.sleep", lambda seconds: None)
+    alert_redis.hsetnx("tg-bot:curve-pools:1", "next", 100)
+    for head in (102, 103):
+        state["head"] = head
+        pools.job()
+    first, fallback = state["payloads"]
+    assert "/tx/0x" + "ab" * 32 in first["text"]
+    assert first["chat_id"] == "@SDLiquidLockerBot"
+    assert first == fallback
 
 
 def test_native_web3_keeps_rpc_fallback_and_poa(monkeypatch):
